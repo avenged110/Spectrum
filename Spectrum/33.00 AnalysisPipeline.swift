@@ -438,8 +438,9 @@ actor AnalysisPipeline: Loggable {
         // Emit .decoding once if no column is ready 300 ms from now. A timer of
         // its own, because the loop below sits in `next()` for as long as the
         // decoder delivers nothing — exactly when the event is needed. The flag
-        // is set before the first `.progress`, and the event is yielded under
-        // its lock, so .decoding can never follow a column.
+        // is set before the first `.progress` and on every way out, and the
+        // event is yielded under its lock, so .decoding can never follow a
+        // column, an error or the end of the run (it would leave the spinner up).
         let columnsStarted = Mutex(false)
         let stallTimer = isRecompute ? nil : Task {
             guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
@@ -449,7 +450,10 @@ actor AnalysisPipeline: Loggable {
                 log("Decode stall detected — emitting .decoding event.")
             }
         }
-        defer { stallTimer?.cancel() }
+        defer {
+            columnsStarted.withLock { $0 = true }
+            stallTimer?.cancel()
+        }
 
         // How far the decoded count may stray from `totalSamples` before the
         // columns are recomputed over the real count: 1 s of audio, so rounding
@@ -715,6 +719,7 @@ actor AnalysisPipeline: Loggable {
             let correctedColumns = allMagnitudes[0].enumerated().map {
                 PipelineColumn(index: $0.offset, magnitudes: $0.element)
             }
+            columnsStarted.withLock { $0 = true }   // may be the first columns of all
             continuation.yield(.progress(fraction: 1.0, columns: correctedColumns))
             await Task.yield()
         }
