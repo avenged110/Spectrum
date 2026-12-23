@@ -122,6 +122,7 @@ final class AnalysisJob: Loggable {
             }
             if Task.isCancelled { Self.log("canceled mid-stream — \(describe())") }
         }
+        if let task { throttle.raiseOnPromotion(task) }
     }
 
     func cancel() {

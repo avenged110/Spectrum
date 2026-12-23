@@ -148,6 +148,7 @@ actor AnalysisPipeline: Loggable {
                     )
                 }
             }
+            throttle.raiseOnPromotion(pipelineTask)
             // When the stream's consumer is abandoned or the ViewModel cancels
             // its outer Task, AsyncStream calls onTermination. Cancel the inner
             // pipeline task immediately so it does not continue running to

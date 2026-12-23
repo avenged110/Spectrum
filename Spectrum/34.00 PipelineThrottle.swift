@@ -56,6 +56,7 @@ final class PipelineThrottle: Sendable {
         var isPaused = false
         var threadQoS: QualityOfService
         var activeDecodeWorkers = 0
+        var tasks: [Task<Void, Never>] = []
     }
 
     private let state: Mutex<State>
@@ -113,6 +114,25 @@ final class PipelineThrottle: Sendable {
             $0.threadQoS         = .userInitiated
             $0.isPaused          = false
         }
+        for task in state.withLock({ s in defer { s.tasks = [] }; return s.tasks }) { Self.raise(task) }
+    }
+
+    /// Have `promote()` raise `task` too: one that carries the run along (feeds the
+    /// decoder's audio on, dispatches the FFTs). A task keeps the priority it was
+    /// created with, and at a prefetch's `.utility` a busy Mac can leave it waiting
+    /// for the better part of a second, freezing the graph now being watched.
+    func raiseOnPromotion(_ task: Task<Void, Never>) {
+        let isPromoted = state.withLock { s in
+            guard s.threadQoS != .userInitiated else { return true }
+            s.tasks.append(task)
+            return false
+        }
+        if isPromoted { Self.raise(task) }
+    }
+
+    /// A task runs at least at the priority of whoever awaits it.
+    private static func raise(_ task: Task<Void, Never>) {
+        Task.detached(priority: .userInitiated) { await task.value }
     }
 
     // MARK: - Waiting (decoder threads)

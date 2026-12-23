@@ -324,11 +324,12 @@ enum AudioDecoder: Loggable {
                 backlog.close()
             }
 
-            Task.detached(priority: throttle.taskPriority) {
+            let delivery = Task.detached(priority: throttle.taskPriority) {
                 await runDecode(url: url, streamIndex: streamIndex, channels: channels,
                                 throttle: throttle, backlog: backlog,
                                 continuation: continuation, canceled: canceled)
             }
+            throttle.raiseOnPromotion(delivery)
         }
         return ChunkStream(buffered: buffered, backlog: backlog)
     }
@@ -623,7 +624,9 @@ enum AudioDecoder: Loggable {
             // a syscall, so only apply it when it actually differs.
             let wantedQoS = worker ? workerQoS(for: throttle) : throttle.threadQoS
             if wantedQoS != appliedQoS {
-                Thread.current.qualityOfService = wantedQoS
+                // Not `Thread.qualityOfService`: it is ignored once a thread runs.
+                pthread_set_qos_class_self_np(wantedQoS == .userInitiated ? QOS_CLASS_USER_INITIATED
+                                              : wantedQoS == .utility ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0)
                 appliedQoS = wantedQoS
             }
             let n = decoder.read(channels: channels, capacity: chunkFrameCount, into: &buffer)
