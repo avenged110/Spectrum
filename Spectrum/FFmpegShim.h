@@ -133,6 +133,9 @@ typedef struct {
     /// Error code of a read that failed other than by reaching the end of the
     /// file (a disconnected drive, say), 0 if none. Decoding ends there.
     int32_t readError;
+    /// Bytes of encoded audio read so far, warm-up and post-roll excluded: over
+    /// a whole stream, divided by its length, the true average bit rate.
+    int64_t payloadBytes;
 } SPKFFmpegSegmentReport;
 
 void SPKFFmpegGetSegmentReport(const SPKFFmpegDecoder *decoder, SPKFFmpegSegmentReport *report);

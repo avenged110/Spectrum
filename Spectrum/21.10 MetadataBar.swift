@@ -307,6 +307,8 @@ struct MetadataBar: View {
             .foregroundStyle(.primary)
             .lineLimit(1)
             .truncationMode(.middle)
+            // A many-channel or DSD512 bit rate has more digits than fit.
+            .minimumScaleFactor(0.7)
             // Filling the full badge frame is the key fix: the Text's
             // contribution to layout is constant regardless of its opacity,
             // so the layout engine has nothing to re-negotiate mid-animation.

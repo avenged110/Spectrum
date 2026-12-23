@@ -74,11 +74,13 @@ enum AudioDecoder: Loggable {
         }
     }
 
-    /// Sample rate and duration as decoded from the bitstream itself, which can
-    /// differ from what the container header claims.
+    /// What the first decoded frame says about the stream, which can differ from
+    /// what the container header claims, or fill in what it leaves out.
     struct ResolvedAudioInfo {
         let sampleRate: Double
         let duration: Double
+        var bitDepth: Int?
+        var channelCount = 0
     }
 
     /// Frames per yielded chunk. 65536 × 4 bytes = 256 KB per mono chunk.
@@ -158,7 +160,9 @@ enum AudioDecoder: Loggable {
             }
             decoder.close()
             return ResolvedAudioInfo(sampleRate: Double(info.sampleRate),
-                                     duration:   info.duration > 0 ? info.duration : metadataDuration)
+                                     duration:   info.duration > 0 ? info.duration : metadataDuration,
+                                     bitDepth:     info.bitDepth > 0 ? Int(info.bitDepth) : nil,
+                                     channelCount: max(0, Int(info.channelCount)))
         }.value
     }
 
@@ -265,6 +269,10 @@ enum AudioDecoder: Loggable {
         fileprivate let buffered: AsyncThrowingStream<Chunk, any Error>
         fileprivate let backlog:  DecodeBacklog
 
+        /// Bytes of encoded audio in the stream; known once it has been read to
+        /// its end, 0 until then.
+        var payloadBytes: Int64 { backlog.payloadBytes }
+
         func makeAsyncIterator() -> Iterator {
             Iterator(base: buffered.makeAsyncIterator(), backlog: backlog)
         }
@@ -305,7 +313,7 @@ enum AudioDecoder: Loggable {
         throttle: PipelineThrottle = .unlimited
     ) -> ChunkStream {
         let channels = channels.isEmpty ? [0] : channels
-        let backlog  = DecodeBacklog()
+        let backlog  = DecodeBacklog(channelCount: channels.count)
         let buffered = AsyncThrowingStream<Chunk, any Error> { continuation in
             // Cooperative cancellation shared by every decoder thread: set when
             // the consumer stops iterating (the pipeline exits early once all
@@ -513,6 +521,8 @@ enum AudioDecoder: Loggable {
         if canceled.withLock({ $0 }) {
             log("segmented decode of \(url.lastPathComponent) stream=\(streamIndex) channels=\(channels) canceled — \(verifier.delivered) samples delivered in \(elapsed).")
         } else {
+            // Every packet lies in exactly one segment's window.
+            backlog.recordPayload(states.reduce(0) { $0 + ($1.endReport?.report.payloadBytes ?? 0) })
             log("segmented decode of \(url.lastPathComponent) stream=\(streamIndex) channels=\(channels) complete — \(verifier.delivered) samples in \(elapsed); "
                 + "\(verifier.boundariesVerified) boundaries verified"
                 + (verifier.compareSamples ? " sample for sample." : " by timestamp."))
@@ -573,7 +583,7 @@ enum AudioDecoder: Loggable {
             log("ERROR: \(url.lastPathComponent) stream=\(streamIndex) from \(start.fixed(1)) s did not open "
                 + "(status=\(status.rawValue)\(errorNote(info.errorCode))).", level: .error)
             if status == SPKFFmpegErrorSeekFailed {
-                sink.finish(throwing: DecoderError.decodeFailed(detail: "seek to \(Int(start)) s failed"))
+                sink.finish(throwing: DecoderError.decodeFailed(detail: "seek to \(start.saturatingInt) s failed"))
                 return
             }
             do    { try throwIfFailed(status, info: info, url: url)
@@ -631,6 +641,9 @@ enum AudioDecoder: Loggable {
                 Array(buffer[c * chunkFrameCount + from ..< c * chunkFrameCount + n])
             })
         }
+        // The whole stream's payload is known here. (Not a segment's: the consumer
+        // of a segmented decode adds those up.)
+        if !worker { backlog?.recordPayload(decoder.segmentReport.payloadBytes) }
         state?.recordEnd(report: decoder.segmentReport,
                          postrollHeads: channels.map { decoder.postrollHead(channel: $0) })
         sink.finish()
@@ -661,13 +674,20 @@ enum AudioDecoder: Loggable {
     /// The one async waiter (the segmented decode's delivery loop) parks a
     /// continuation in the state instead.
     fileprivate final class DecodeBacklog: Sendable {
-        /// 4 M frames: 16 MB per channel, well under 0.1 s of FFT work.
-        private static let chunkLimit = 64
+        /// 64 chunks for up to four channels: 4 M frames, 16 MB per channel,
+        /// well under 0.1 s of FFT work. More channels share that memory, down
+        /// to 8 chunks each, enough to keep the decoder and the FFTs overlapping.
+        private let chunkLimit: Int
+
+        init(channelCount: Int) {
+            chunkLimit = max(8, min(64, 256 / max(1, channelCount)))
+        }
 
         private struct State {
             var chunks  = 0
             var segment = 0
             var closed  = false
+            var payload: Int64 = 0
             var waiter: CheckedContinuation<Void, Never>?
         }
         private let state = Mutex(State())
@@ -677,7 +697,7 @@ enum AudioDecoder: Loggable {
             condition.lock()
             let waiter = state.withLock { s -> CheckedContinuation<Void, Never>? in
                 change(&s)
-                guard s.closed || s.chunks < Self.chunkLimit else { return nil }
+                guard s.closed || s.chunks < chunkLimit else { return nil }
                 defer { s.waiter = nil }
                 return s.waiter
             }
@@ -692,13 +712,16 @@ enum AudioDecoder: Loggable {
         func close()                     { update { $0.closed = true } }
         /// Makes waiting threads look at their stop condition again.
         func wakeThreads()               { update { _ in } }
+        /// Not backpressure, but this is what the decode and its consumer share.
+        func recordPayload(_ bytes: Int64) { state.withLock { $0.payload = bytes } }
+        var payloadBytes: Int64          { state.withLock { $0.payload } }
         /// Call before yielding, so the consumer cannot take the chunk first.
         func chunkYielded()              { state.withLock { $0.chunks += 1 } }
 
         func waitForRoom() async {
             await withCheckedContinuation { continuation in
                 let hasRoom = state.withLock { s in
-                    if s.closed || s.chunks < Self.chunkLimit { return true }
+                    if s.closed || s.chunks < chunkLimit { return true }
                     s.waiter = continuation
                     return false
                 }
@@ -707,7 +730,7 @@ enum AudioDecoder: Loggable {
         }
 
         func blockUntilRoom(unless shouldStop: () -> Bool) {
-            block(unless: shouldStop) { $0.chunks < Self.chunkLimit }
+            block(unless: shouldStop) { $0.chunks < chunkLimit }
         }
 
         func blockUntilWanted(segment k: Int, window: Int, unless shouldStop: () -> Bool) {

@@ -279,18 +279,23 @@ actor AnalysisPipeline: Loggable {
         // all updated before any .progress events arrive.
         let resolvedMetadata: AudioMetadata
         let rateChanged     = abs(sampleRate - metadata.sampleRate) > 0.5
+        // What the header left out, the decoder may still have found.
+        let bitDepth        = metadata.bitDepth ?? resolved.bitDepth
+        let channelCount    = metadata.channelCount > 0 ? metadata.channelCount : resolved.channelCount
         let durationChanged = !(abs(duration - metadata.duration) <= 0.5)
-        if rateChanged || durationChanged {
+        if rateChanged || durationChanged || bitDepth != metadata.bitDepth || channelCount != metadata.channelCount {
             log("Audio info corrected: "
               + "sampleRate \(metadata.sampleRate) → \(sampleRate) Hz, "
               + "duration \(metadata.duration.fixed(2))s "
-              + "→ \(duration.fixed(2))s.")
+              + "→ \(duration.fixed(2))s, "
+              + "bitDepth \(metadata.bitDepth ?? 0) → \(bitDepth ?? 0), "
+              + "channels \(metadata.channelCount) → \(channelCount).")
             resolvedMetadata = AudioMetadata(
                 fileName:     metadata.fileName,
                 codec:        metadata.codec,
                 sampleRate:   sampleRate,
-                bitDepth:     metadata.bitDepth,
-                channelCount: metadata.channelCount,
+                bitDepth:     bitDepth,
+                channelCount: channelCount,
                 bitrate:      metadata.bitrate,
                 duration:     duration,
                 streamCount:  metadata.streamCount
@@ -354,11 +359,16 @@ actor AnalysisPipeline: Loggable {
         // otherwise. The ruler must span the same audio the image does, so the
         // duration correction is decided once, here, and published as metadata
         // rather than re-derived downstream from possibly different figures.
-        if result.coveredSamples != totalSamples {
-            let corrected = resolvedMetadata.with(duration: Double(result.coveredSamples) / sampleRate)
-            log("Duration corrected to match the recomputed columns: "
-              + "\(resolvedMetadata.duration.fixed(2))s → "
-              + "\(corrected.duration.fixed(2))s.")
+        // The bitrate is settled here too, now that all of the audio was seen.
+        let bitrate = resolvedMetadata.correctedBitrate(payloadBytes: result.payloadBytes,
+                                                        seconds: Double(result.actualSamples) / sampleRate)
+        if result.coveredSamples != totalSamples || bitrate != resolvedMetadata.bitrate {
+            let duration = result.coveredSamples != totalSamples
+                ? Double(result.coveredSamples) / sampleRate : resolvedMetadata.duration
+            let corrected = resolvedMetadata.with(duration: duration, bitrate: bitrate)
+            log("Header corrected from the decoded audio: duration "
+              + "\(resolvedMetadata.duration.fixed(2))s → \(corrected.duration.fixed(2))s, bitrate "
+              + "\(resolvedMetadata.formattedBitrate ?? "N/A") → \(corrected.formattedBitrate ?? "N/A").")
             continuation.yield(.metadata(corrected))
         }
         log("All columns computed (\(outputWidth)×\(outputHeight)) for channel"
@@ -385,7 +395,7 @@ actor AnalysisPipeline: Loggable {
     /// displayed channel (the only one `.progress` reports), the rest are
     /// companions. `magnitudes[slot][column]` holds every slot's columns.
     ///
-    /// Returns `(magnitudes, actualSamples, coveredSamples)` on success, or `nil`
+    /// Returns `(magnitudes, actualSamples, coveredSamples, payloadBytes)` on success, or `nil`
     /// if the task was canceled. `actualSamples` is the number of PCM samples
     /// that were actually decoded, which may be less than `totalSamples` for
     /// truncated or malformed files, or more when the header understates the
@@ -422,7 +432,7 @@ actor AnalysisPipeline: Loggable {
         throttle: PipelineThrottle,
         continuation: AsyncStream<PipelineEvent>.Continuation,
         isRecompute: Bool = false
-    ) async throws -> (magnitudes: [[[Float]]], actualSamples: Int, coveredSamples: Int)? {
+    ) async throws -> (magnitudes: [[[Float]]], actualSamples: Int, coveredSamples: Int, payloadBytes: Int64)? {
 
         // The decoded samples not yet consumed: one array per channel slot, all the same
         // length. `base` is the stream index of `samples[0]`: every index below is
@@ -740,7 +750,8 @@ actor AnalysisPipeline: Loggable {
             await Task.yield()
         }
 
-        return (magnitudes: allMagnitudes, actualSamples: actualSamples, coveredSamples: coveredSamples)
+        return (magnitudes: allMagnitudes, actualSamples: actualSamples, coveredSamples: coveredSamples,
+                payloadBytes: decodeStream.payloadBytes)
     }
 
     // MARK: - Sample count

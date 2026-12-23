@@ -11,14 +11,17 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/common.h>
 #include <libavutil/dict.h>
 #include <libavutil/log.h>
 #include <libavutil/samplefmt.h>
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 // MARK: - Decoder handle
 
@@ -62,6 +65,7 @@ struct SPKFFmpegDecoder {
     int              skippedFrames;
     int              lastDecodeError;
     int              readError;
+    int64_t          payloadBytes;    // see SPKFFmpegSegmentReport
 };
 
 // MARK: - Helpers
@@ -78,7 +82,7 @@ static int isDSD(enum AVCodecID id) {
 /// because that is the Nyquist limit the spectrogram is drawn to.
 static const char *codecDisplayName(enum AVCodecID id, int profile, int sampleRate) {
     if (isDSD(id)) {
-        switch (sampleRate * 8 / 44100) {
+        switch (sampleRate * 8LL / 44100) {
         case 64:  return "DSD64";
         case 128: return "DSD128";
         case 256: return "DSD256";
@@ -167,6 +171,9 @@ static int otherMediaStreamCount(const AVFormatContext *fmt, const AVStream *st)
     return others;
 }
 
+/// Above any real audio stream (32 channels of 32-bit PCM at 768 kHz: 0.8 Gbit/s).
+#define SPK_MAX_BIT_RATE 1000000000LL
+
 /// Fill `info` from the container + stream without opening a decoder.
 static void describeStream(AVFormatContext *fmt, AVStream *st, SPKFFmpegStreamInfo *info) {
     AVCodecParameters *par = st->codecpar;
@@ -177,8 +184,12 @@ static void describeStream(AVFormatContext *fmt, AVStream *st, SPKFFmpegStreamIn
     // Bit depth: the container's BitDepth element lands in bits_per_coded_sample
     // for Matroska, FLAC/ALAC extradata in bits_per_raw_sample, and PCM carries
     // it in the codec id itself. Lossy codecs report 0 (shown as nothing).
+    // PCM can hold fewer bits than its samples are wide (20 in 24, 24 in 32):
+    // the decoder reports the width, the container the bits that count.
     if (isLossless(par->codec_id, par->profile)) {
         info->bitDepth = isDSD(par->codec_id) ? 1
+                       : av_get_bits_per_sample(par->codec_id) > 0 && par->bits_per_coded_sample > 0
+                         && par->bits_per_coded_sample < par->bits_per_raw_sample ? par->bits_per_coded_sample
                        : par->bits_per_raw_sample > 0 ? par->bits_per_raw_sample
                        : par->bits_per_coded_sample > 0 ? par->bits_per_coded_sample
                        : av_get_bits_per_sample(par->codec_id);
@@ -203,6 +214,7 @@ static void describeStream(AVFormatContext *fmt, AVStream *st, SPKFFmpegStreamIn
     if (info->bitRate <= 0) {
         const AVDictionaryEntry *bps = av_dict_get(st->metadata, "BPS", NULL, AV_DICT_IGNORE_SUFFIX);
         if (bps) info->bitRate = strtoll(bps->value, NULL, 10);
+        if (info->bitRate > SPK_MAX_BIT_RATE) info->bitRate = 0;   // a damaged or bogus tag
     }
     if (info->bitRate <= 0 && otherMediaStreamCount(fmt, st) == 0) {
         // Audio-only container with a single stream (FLAC, MP3, M4A, WAV…):
@@ -219,24 +231,76 @@ static void describeStream(AVFormatContext *fmt, AVStream *st, SPKFFmpegStreamIn
     }
 }
 
+/// Bytes needed to read a DTS core header up to its PCMR field, which ends at
+/// bit 114: nine words in the 14-bit framing.
+#define DTS_HEADER_BYTES 18
+
+/// Payload bits per 16-bit word (16 or 14) if a DTS core sync starts at `h`
+/// (at least 4 bytes), else 0. `*swapped`: the words are little-endian.
+static int dtsWordBits(const uint8_t *h, int *swapped) {
+    const uint32_t sync = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
+    *swapped = sync == 0xFE7F0180 || sync == 0xFF1F00E8;
+    if (sync == 0x7FFE8001 || sync == 0xFE7F0180) return 16;
+    if (sync == 0x1FFFE800 || sync == 0xFF1F00E8) return 14;
+    return 0;
+}
+
+/// Bit `pos` of the DTS header at `h`, counting payload bits only.
+static int dtsBit(const uint8_t *h, int pos, int wordBits, int swapped) {
+    const int bit = pos % wordBits + 16 - wordBits;
+    return (h[2 * (pos / wordBits) + ((bit >> 3) ^ swapped)] >> (7 - (bit & 7))) & 1;
+}
+
+/// Encoded bytes in `pkt`. The 14-bit DTS framing pads every 14 bits to 16;
+/// the padding is not audio.
+static int64_t payloadSize(const AVPacket *pkt, enum AVCodecID id) {
+    int swapped;
+    if (id == AV_CODEC_ID_DTS && pkt->size >= 4 && dtsWordBits(pkt->data, &swapped) == 14)
+        return pkt->size * 7LL / 8;
+    return pkt->size;
+}
+
+/// Whether the WAV file at `path` has a WAVE_FORMAT_EXTENSIBLE header.
+static int isExtensibleWAV(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char h[12];
+    int found = 0;
+    if (fread(h, 1, 12, f) == 12 && !memcmp(h + 8, "WAVE", 4)) {
+        // A few chunks (JUNK, bext, ds64) may precede "fmt "; the cap keeps a
+        // damaged file from being walked end to end.
+        for (int i = 0; i < 64 && fread(h, 1, 8, f) == 8; i++) {
+            if (!memcmp(h, "fmt ", 4)) {
+                found = fread(h, 1, 2, f) == 2 && h[0] == 0xFE && h[1] == 0xFF;
+                break;
+            }
+            const uint32_t size = (uint32_t)h[7] << 24 | (uint32_t)h[6] << 16 | (uint32_t)h[5] << 8 | h[4];
+            if (fseeko(f, (off_t)size + (size & 1), SEEK_CUR) != 0) break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
 /// Source PCM resolution of a DTS stream, read from the PCMR field of the
 /// first core frame header found in `pkt` (ETSI TS 102 114 §5.3.1). A lossy
 /// DTS core has no decoded "bit depth", but this is what the encoder was fed
-/// and what MediaInfo reports. Returns 0 if no 16-bit big-endian core sync is
-/// found (14-bit and little-endian framings are effectively never muxed).
+/// and what MediaInfo reports. Handles all four framings: 16-bit words and the
+/// 14-bit ones of DTS CDs, in either byte order. Returns 0 if no core sync is found.
 static int dtsSourceBitDepth(const AVPacket *pkt) {
     static const int pcmrBits[8] = { 16, 16, 20, 20, 0, 24, 24, 0 };
     const uint8_t *d = pkt->data; int n = pkt->size;
-    for (int i = 0; i + 16 <= n; i++) {
-        if (d[i] != 0x7F || d[i+1] != 0xFE || d[i+2] != 0x80 || d[i+3] != 0x01) continue;
+    for (int i = 0; i + DTS_HEADER_BYTES <= n; i++) {
+        int swapped, wordBits = dtsWordBits(d + i, &swapped);
+        if (!wordBits) continue;
         // Bit offsets after the 32-bit sync: FTYPE1 SHORT5 CPF1 NBLKS7 FSIZE14 AMODE6
         // SFREQ4 RATE5 FIXED1 DYNF1 TIMEF1 AUXF1 HDCD1 EXTID3 EXT1 ASPF1 LFF2 HFLAG1
         // [HCRC16 if CPF] FILTS1 VERNUM4 CHIST2 PCMR3  → PCMR starts at bit 95 (+16).
         const uint8_t *h = d + i;
-        int cpf = (h[4] >> 1) & 1;
+        int cpf = dtsBit(h, 38, wordBits, swapped);
         int pos = 95 + (cpf ? 16 : 0);
         int v = 0;
-        for (int b = 0; b < 3; b++, pos++) v = (v << 1) | ((h[pos >> 3] >> (7 - (pos & 7))) & 1);
+        for (int b = 0; b < 3; b++, pos++) v = (v << 1) | dtsBit(h, pos, wordBits, swapped);
         return pcmrBits[v & 7];
     }
     return 0;
@@ -257,6 +321,11 @@ static SPKFFmpegStatus openAndSelect(const char *path, int32_t streamIndex,
     // every failure this bridge cares about is reported through the status code.
     av_log_set_level(AV_LOG_QUIET);
 
+    // Opening a named pipe waits for a writer, possibly forever.
+    struct stat attributes;
+    if (stat(path, &attributes) != 0) { info->errorCode = AVERROR(errno); return SPKFFmpegErrorCannotOpen; }
+    if (!S_ISREG(attributes.st_mode)) { info->errorCode = AVERROR(EINVAL); return SPKFFmpegErrorCannotOpen; }
+
     AVFormatContext *fmt = NULL;
     int err = avformat_open_input(&fmt, path, NULL, NULL);
     if (err < 0) { info->errorCode = err; return SPKFFmpegErrorCannotOpen; }
@@ -266,6 +335,13 @@ static SPKFFmpegStatus openAndSelect(const char *path, int32_t streamIndex,
         avformat_close_input(&fmt);
         return SPKFFmpegErrorCannotOpen;
     }
+
+    // libavformat takes every WAV with 24-bit samples in 32-bit slots for Cool
+    // Edit's 24-bit float. With an extensible header it is plain PCM: 24 valid
+    // bits at the top of a 32-bit integer.
+    if (fmt->nb_streams == 1 && fmt->streams[0]->codecpar->codec_id == AV_CODEC_ID_PCM_F24LE
+        && isExtensibleWAV(path))
+        fmt->streams[0]->codecpar->codec_id = AV_CODEC_ID_PCM_S32LE;
 
     // Count audio streams and the subset the bundled decoders accept, keeping
     // the stream at `streamIndex` — clamped to the last decodable one, matching
@@ -470,7 +546,7 @@ static int nextFrame(SPKFFmpegDecoder *d) {
                     return 0;
                 }
                 if (d->firstKeptPts == AV_NOPTS_VALUE) d->firstKeptPts = pts;
-                d->keptEndPts = pts + frameDuration(d);
+                d->keptEndPts = av_sat_add64(pts, frameDuration(d));
             }
             d->framePos = 0;
             d->frameValid = 1;
@@ -506,6 +582,14 @@ static int nextFrame(SPKFFmpegDecoder *d) {
                 av_packet_unref(d->packet);
                 continue;
             }
+            {
+                // Without a timestamp, only a decoder of the whole stream can
+                // say the packet is its own.
+                int64_t pts = d->packet->pts != AV_NOPTS_VALUE ? d->packet->pts : d->packet->dts;
+                if (pts == AV_NOPTS_VALUE ? d->startPts == INT64_MIN
+                                          : pts >= d->startPts && (d->endPts == AV_NOPTS_VALUE || pts < d->endPts))
+                    d->payloadBytes += payloadSize(d->packet, d->codec->codec_id);
+            }
             ret = avcodec_send_packet(d->codec, d->packet);
             av_packet_unref(d->packet);
             // A corrupt packet (ret < 0, not EAGAIN) is skipped rather than
@@ -525,17 +609,17 @@ SPKFFmpegStatus SPKFFmpegProbe(const char *path, int32_t streamIndex, SPKFFmpegS
     SPKFFmpegStatus status = openAndSelect(path, streamIndex, info, &fmt, &st, &codec);
 
     // DTS: the container rarely carries a BitDepth element, so read the source
-    // resolution from the first audio packet's core header. Done only here —
+    // resolution from an audio packet's core header: the first one's, or of the
+    // next few should that be damaged. Done only here —
     // the probe closes the file anyway — because packets consumed by
     // av_read_frame are not replayed to a decoder opened afterwards.
     if (status == SPKFFmpegOK && st->codecpar->codec_id == AV_CODEC_ID_DTS && info->bitDepth <= 0) {
         AVPacket *pkt = av_packet_alloc();
         if (pkt) {
-            while (av_read_frame(fmt, pkt) >= 0) {
-                int isOurs = pkt->stream_index == st->index;
-                if (isOurs) info->bitDepth = dtsSourceBitDepth(pkt);
+            int tries = 8;
+            while (tries > 0 && info->bitDepth <= 0 && av_read_frame(fmt, pkt) >= 0) {
+                if (pkt->stream_index == st->index) { info->bitDepth = dtsSourceBitDepth(pkt); tries--; }
                 av_packet_unref(pkt);
-                if (isOurs) break;
             }
             av_packet_free(&pkt);
         }
@@ -548,6 +632,13 @@ SPKFFmpegStatus SPKFFmpegProbe(const char *path, int32_t streamIndex, SPKFFmpegS
 SPKFFmpegDecoder *SPKFFmpegOpen(const char *path, int32_t streamIndex,
                                 SPKFFmpegStreamInfo *info, SPKFFmpegStatus *status) {
     return SPKFFmpegOpenSegment(path, streamIndex, 0, 0, info, status);
+}
+
+/// `seconds` (not negative) in AV_TIME_BASE units. A damaged header can claim
+/// a length whose conversion would not fit.
+static int64_t microseconds(double seconds) {
+    const double us = seconds * AV_TIME_BASE;
+    return us < 9.0e18 ? (int64_t)us : INT64_MAX;
 }
 
 /// Seconds of audio decoded and discarded ahead of a segment start so the
@@ -589,9 +680,9 @@ SPKFFmpegDecoder *SPKFFmpegOpenSegment(const char *path, int32_t streamIndex,
         d->post = malloc(sizeof(float) * SPK_TAIL_CHANNELS * SPK_POST_LENGTH);
         if (!d->post) { SPKFFmpegClose(d); *status = SPKFFmpegErrorDecodeFailed; return NULL; }
     }
-    d->startPts    = startSeconds > 0 ? av_rescale_q((int64_t)(startSeconds * AV_TIME_BASE),
+    d->startPts    = startSeconds > 0 ? av_rescale_q(microseconds(startSeconds),
                                                      AV_TIME_BASE_Q, st->time_base) : INT64_MIN;
-    d->endPts      = endSeconds > 0   ? av_rescale_q((int64_t)(endSeconds * AV_TIME_BASE),
+    d->endPts      = endSeconds > 0   ? av_rescale_q(microseconds(endSeconds),
                                                      AV_TIME_BASE_Q, st->time_base) : AV_NOPTS_VALUE;
 
     // Seek BEFORE marking other streams discarded: av_find_default_stream_index
@@ -602,7 +693,7 @@ SPKFFmpegDecoder *SPKFFmpegOpenSegment(const char *path, int32_t streamIndex,
                                                                      : SPK_SEGMENT_PREROLL_SECONDS;
         double target = startSeconds - preroll;
         if (target < 0) target = 0;
-        int err = av_seek_frame(fmt, -1, (int64_t)(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+        int err = av_seek_frame(fmt, -1, microseconds(target), AVSEEK_FLAG_BACKWARD);
         if (err < 0) {
             info->errorCode = err;
             SPKFFmpegClose(d); *status = SPKFFmpegErrorSeekFailed; return NULL;
@@ -650,7 +741,9 @@ SPKFFmpegDecoder *SPKFFmpegOpenSegment(const char *path, int32_t streamIndex,
     }
     if (d->frame->sample_rate > 0)            info->sampleRate   = d->frame->sample_rate;
     if (d->frame->ch_layout.nb_channels > 0)  info->channelCount = d->frame->ch_layout.nb_channels;
-    if (isLossless(d->codec->codec_id, d->codec->profile) && d->codec->bits_per_raw_sample > 0)
+    // PCM's depth is the container's to tell (see describeStream).
+    if (isLossless(d->codec->codec_id, d->codec->profile) && d->codec->bits_per_raw_sample > 0
+        && !(info->bitDepth > 0 && av_get_bits_per_sample(d->codec->codec_id) > 0))
         info->bitDepth = d->codec->bits_per_raw_sample;
     return d;
 }
@@ -705,6 +798,7 @@ void SPKFFmpegGetSegmentReport(const SPKFFmpegDecoder *d, SPKFFmpegSegmentReport
     r->skippedFrames      = d->skippedFrames;
     r->lastDecodeError    = d->lastDecodeError;
     r->readError          = d->readError;
+    r->payloadBytes       = d->payloadBytes;
 }
 
 int32_t SPKFFmpegPostrollHead(const SPKFFmpegDecoder *d, int32_t channel, float *out, int32_t capacity) {

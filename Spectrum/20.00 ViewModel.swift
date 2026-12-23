@@ -1299,13 +1299,13 @@ final class SpectrogramViewModel: Loggable {
         switch event {
 
         case .metadata(let headerMeta):
-            // A truncated file's header duration was already corrected by an
+            // A wrong header duration or bitrate was already corrected by an
             // earlier run of this stream (the pipeline's final `.metadata`,
-            // cached with the run); keep the ruler there rather than flipping
-            // back to the header value for the length of this run until the
-            // pipeline corrects it again at the end.
+            // cached with the run); keep those rather than flipping back to
+            // the header's for the length of this run until the pipeline
+            // corrects them again at the end.
             let known = magnitudeCache.first { $0.key.streamIndex == job.key.streamIndex }?.value.metadata
-            let meta  = known.map { $0.sampleRate == headerMeta.sampleRate ? headerMeta.with(duration: $0.duration) : headerMeta }
+            let meta  = known.map { $0.sampleRate == headerMeta.sampleRate ? headerMeta.with(duration: $0.duration, bitrate: $0.bitrate) : headerMeta }
                         ?? headerMeta
             let resolvedClamp     = Preferences.frequencyAxisClamp
             let resolvedEffective = resolvedEffectiveNyquist(for: meta, clamp: resolvedClamp)
@@ -1316,6 +1316,8 @@ final class SpectrogramViewModel: Loggable {
                 + "sampleRate=\(meta.formattedSampleRate), "
                 + "channels=\(meta.channelDescription), "
                 + "duration=\(meta.formattedDuration), "
+                + "bitrate=\(meta.formattedBitrate ?? "N/A"), "
+                + "bitDepth=\(meta.formattedBitDepth ?? "N/A"), "
                 + "actualNyquist=\(resolvedActual.fixed(0)) Hz, "
                 + "effectiveNyquist=\(resolvedEffective.fixed(0)) Hz "
                 + "(clamp=\(resolvedClamp))"
