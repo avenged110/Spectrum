@@ -215,7 +215,11 @@ final class SpectrogramViewModel: Loggable {
             if let window = hostingWindow, window !== oldValue {
                 MainWindowLifetime.terminateWhenClosed(window)
             }
-            if hostingWindow !== oldValue { observeSheets() }
+            if hostingWindow !== oldValue {
+                observeSheets()
+                observeVisibility()
+                presentNextAlert()   // one raised before there was a window
+            }
             guard let window = hostingWindow,
                   window !== oldValue,
                   !displayLink.isRunning,
@@ -266,11 +270,35 @@ final class SpectrogramViewModel: Loggable {
     private func syncSheetState(retries: Int) {
         let attached = hostingWindow?.attachedSheet != nil
         if isSheetPresented != attached { isSheetPresented = attached }
-        guard attached, retries > 0 else { return }
+        guard attached else { presentNextAlert(); return }
+        guard retries > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
             MainActor.assumeIsolated { self?.syncSheetState(retries: retries - 1) }
         }
     }
+
+    /// Log when the window is covered, minimized or hidden, or the display is off:
+    /// the display link stops ticking then, so a run finishes without being painted
+    /// until the window shows again. In a log that looks just like a hang.
+    private func observeVisibility() {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
+        visibilityObserver = nil
+        guard let window = hostingWindow else { return }
+        visibilityObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.hostingWindow else { return }
+                let visible = window.occlusionState.contains(.visible)
+                guard visible != self.windowWasVisible else { return }
+                self.windowWasVisible = visible
+                self.log(visible ? "Window visible — painting resumes."
+                                 : "Window not visible (covered, minimized, hidden or display off) — painting pauses.")
+            }
+        }
+    }
+
+    @ObservationIgnored private var visibilityObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var windowWasVisible = true
 
     // MARK: - @AppStorage mirror — frequencyAxisClamp
 
@@ -411,6 +439,11 @@ final class SpectrogramViewModel: Loggable {
     /// before the 300 ms window has elapsed.
     private var clampDebounceTask: Task<Void, Never>? = nil
 
+    /// When the current foreground run started, and whether it has painted yet.
+    /// For the log only.
+    private var runStart = ContinuousClock.now
+    private var firstPaintPending = false
+
     // MARK: - Animation
 
     private static let metadataAnimation = Animation.easeInOut(duration: 0.18)
@@ -431,7 +464,9 @@ final class SpectrogramViewModel: Loggable {
         let startupClamp = Preferences.frequencyAxisClamp
         let startupMsg = "Startup preferences — "
             + "frequencyAxisClamp=\(startupClamp), "
-            + "hopFraction=\(Preferences.overlapFraction)"
+            + "hopFraction=\(Preferences.overlapFraction), "
+            + "backgroundPrefetch=\(Preferences.backgroundPrefetch), "
+            + "limitedBackgroundPrefetch=\(Preferences.limitedBackgroundPrefetch)"
         log(startupMsg)
     }
 
@@ -445,8 +480,10 @@ final class SpectrogramViewModel: Loggable {
     /// appropriate alert is presented immediately and the current file/spectrogram is
     /// left completely undisturbed. Only after a clean compatibility check does this method clear
     /// the existing state and begin analysis.
-    func open(url: URL) {
-        log("open(url:) — \(url.lastPathComponent)")
+    ///
+    /// `source` says where the request came from, for the log.
+    func open(url: URL, from source: String) {
+        log("open(url:) — \(url.lastPathComponent) (\(source))")
         openGeneration += 1
         let generation = openGeneration
         // `open(url:)` is a synchronous method on a `@MainActor` class; the
@@ -461,7 +498,7 @@ final class SpectrogramViewModel: Loggable {
                 return
             }
             if case .failure(let error) = probe {
-                Self.log("Cannot open \(url.lastPathComponent) — \(error.localizedDescription)")
+                Self.log("ERROR: Cannot open \(url.lastPathComponent) — \(error.localizedDescription)", level: .error)
                 switch error {
                 case AudioDecoder.DecoderError.unsupportedContainer: presentAlert(.unsupportedContainer)
                 case AudioDecoder.DecoderError.incompatibleStreams:  presentAlert(.incompatibleStreams)
@@ -656,7 +693,9 @@ final class SpectrogramViewModel: Loggable {
             suggestedName = "spectrogram.png"
         }
         log("Export triggered — suggestedName=\(suggestedName)")
-        Exporter.presentSavePanel(window: window, suggestedName: suggestedName)
+        Exporter.presentSavePanel(window: window, suggestedName: suggestedName) { [weak self] alert in
+            self?.presentAsSheet(alert)
+        }
     }
 
     // MARK: - Open file dialog
@@ -665,6 +704,7 @@ final class SpectrogramViewModel: Loggable {
         // As for export: a second sheet would never be presented, and the
         // presenter's continuation would wait for it forever.
         guard !isSheetPresented else { return }
+        log("Open panel shown.")
         Task { @MainActor in
             let configuration = OpenPanelConfiguration(
                 canChooseFiles: true,
@@ -683,7 +723,9 @@ final class SpectrogramViewModel: Loggable {
                 attachedTo: hostingWindow
             )
             if case .urls(let urls) = result, let url = urls.first {
-                self.open(url: url)
+                self.open(url: url, from: "Open panel")
+            } else {
+                log("Open panel canceled.")
             }
         }
     }
@@ -743,7 +785,7 @@ final class SpectrogramViewModel: Loggable {
         let mags = run.magnitudes
         let meta = run.metadata
         guard outputWidth > 0, outputHeight > 0 else {
-            log("ERROR: recolorFromCache() — called with zero output dimensions; ignoring.")
+            log("ERROR: recolorFromCache() — called with zero output dimensions; ignoring.", level: .error)
             return false
         }
         guard mags.count == outputWidth else {
@@ -751,7 +793,7 @@ final class SpectrogramViewModel: Loggable {
             // dimension change and the cache write refuse a mismatch, so this
             // should be unreachable; the caller evicts the entry and recomputes.
             log("ERROR: recolorFromCache() — column count mismatch "
-                + "(\(mags.count) cached vs \(outputWidth) expected); ignoring.")
+                + "(\(mags.count) cached vs \(outputWidth) expected); ignoring.", level: .error)
             return false
         }
 
@@ -776,7 +818,7 @@ final class SpectrogramViewModel: Loggable {
             effectiveNyquist: effective,
             actualNyquist:    actualNyquist
         ) else {
-            log("ERROR: recolorFromCache() — ImageBuilder init failed.")
+            log("ERROR: recolorFromCache() — ImageBuilder init failed.", level: .error)
             return false
         }
 
@@ -785,7 +827,7 @@ final class SpectrogramViewModel: Loggable {
         }
 
         guard let image = builder.makeImage() else {
-            log("ERROR: recolorFromCache() — builder.makeImage() returned nil.")
+            log("ERROR: recolorFromCache() — builder.makeImage() returned nil.", level: .error)
             return false
         }
 
@@ -869,6 +911,10 @@ final class SpectrogramViewModel: Loggable {
             }
 
             spectrogramImage = image
+            if firstPaintPending {
+                firstPaintPending = false
+                log("First columns painted \(runStart.duration(to: .now)) after the run started.")
+            }
         }
 
         if completionPending && pendingColumns.isEmpty {
@@ -959,6 +1005,9 @@ final class SpectrogramViewModel: Loggable {
             + "channel=\(settings.channelIndex), stream=\(settings.streamIndex)"
         log(startAnalysisMsg)
 
+        runStart          = .now
+        firstPaintPending = true
+
         // Cancel any in-flight job and tear down the previous render state.
         if foregroundJob != nil {
             log("Canceling in-flight analysis job.")
@@ -1019,7 +1068,7 @@ final class SpectrogramViewModel: Loggable {
         if activeBuilder == nil {
             log("ERROR: startAnalysis() — ImageBuilder init failed "
                 + "(effective=\(builderEffective), actual=\(builderActual)). "
-                + "Aborting.")
+                + "Aborting.", level: .error)
             analysisState = .idle
             return
         }
@@ -1129,7 +1178,7 @@ final class SpectrogramViewModel: Loggable {
             actualNyquist:    actual
         ) else {
             log("ERROR: startAnalysis() — ImageBuilder init failed for retarget "
-                + "(effective=\(effective), actual=\(actual)); run continues unchanged.")
+                + "(effective=\(effective), actual=\(actual)); run continues unchanged.", level: .error)
             return
         }
         // The job records every column in emission order and the pending queue
@@ -1160,7 +1209,8 @@ final class SpectrogramViewModel: Loggable {
         if let builder = activeBuilder, let finalImage = builder.makeImage() {
             isSpectrogramFading = false
             spectrogramImage    = finalImage
-            log("run finalized — final image produced.")
+            log("run finalized — final image produced \(runStart.duration(to: .now)) after the run started; "
+                + "app memory \(memoryFootprintMB()) MB.")
         } else {
             log("WARNING: run finalized without an image (activeBuilder=\(activeBuilder == nil ? "nil" : "set")).")
         }
@@ -1311,7 +1361,7 @@ final class SpectrogramViewModel: Loggable {
                     log("ImageBuilder rebuilt successfully.")
                 } else {
                     log("ERROR: ImageBuilder rebuild failed — "
-                        + "effective=\(resolvedEffective), actual=\(resolvedActual).")
+                        + "effective=\(resolvedEffective), actual=\(resolvedActual).", level: .error)
                 }
             }
 
@@ -1378,7 +1428,7 @@ final class SpectrogramViewModel: Loggable {
             isSpectrogramFading = false
             foregroundJob       = nil   // nil out before the alert so state is consistent
             analysisState = .error(message)
-            log(".error — \(message)")
+            log("ERROR: .error — \(message) — \(job.describe())", level: .error)
             presentAlert(.processing(message))
         }
     }
@@ -1430,6 +1480,8 @@ final class SpectrogramViewModel: Loggable {
 
     /// Called by `ContentView` when either Settings checkbox changes.
     func handleBackgroundPrefetchChange() {
+        log("Prefetch settings — backgroundPrefetch=\(Preferences.backgroundPrefetch), "
+            + "limitedBackgroundPrefetch=\(Preferences.limitedBackgroundPrefetch)")
         if !Preferences.backgroundPrefetch {
             log("backgroundPrefetch disabled — canceling.")
             cancelPrefetchJob()
@@ -1648,17 +1700,17 @@ final class SpectrogramViewModel: Loggable {
         case .unsupportedContainer:
             alert.messageText     = "Compatibility Error"
             alert.informativeText = "This file's format is not supported at this time."
-            presentWarningAlert(alert)
+            presentAsSheet(alert)
 
         case .incompatibleStreams:
             alert.messageText     = "Compatibility Error"
             alert.informativeText = "The file does not contain a compatible audio stream."
-            presentWarningAlert(alert)
+            presentAsSheet(alert)
 
         case .cannotOpen(let message):
             alert.messageText     = "Cannot Open File"
             alert.informativeText = message
-            presentWarningAlert(alert)
+            presentAsSheet(alert)
 
         case .processing(let message):
             alert.messageText     = "Processing Error"
@@ -1685,33 +1737,37 @@ final class SpectrogramViewModel: Loggable {
                 Self.log("ViewModel reset to idle after processing error dismissal.")
             }
 
-            if let window = sheetHostWindow {
-                alert.beginSheetModal(for: window) { _ in resetAfterDismissal() }
-            } else {
-                alert.runModal()
-                resetAfterDismissal()
-            }
+            presentAsSheet(alert, onDismiss: resetAfterDismissal)
         }
     }
 
-    /// The window to present an alert sheet on: `hostingWindow`, unless it
-    /// already shows a sheet (the Open or Save panel) — a second sheet is never
-    /// presented and its completion never runs, which would lose the alert and,
-    /// for a processing error, the reset that its dismissal performs. `nil`
-    /// means run the alert app-modally instead.
-    private var sheetHostWindow: NSWindow? {
-        guard let window = hostingWindow, window.attachedSheet == nil else { return nil }
-        return window
+    // MARK: - Alert sheets
+
+    /// Alerts waiting for the window: it can show one sheet at a time.
+    @ObservationIgnored private var pendingAlerts: [(alert: NSAlert, onDismiss: () -> Void)] = []
+
+    /// Present `alert` as a sheet on the main window: the only way the app shows
+    /// an alert. While another sheet is up (the Open or Save panel, or an earlier
+    /// alert), or before the window exists, it waits its turn. It never falls back
+    /// to a detached, app-modal alert, which would block the whole app.
+    private func presentAsSheet(_ alert: NSAlert, onDismiss: @escaping () -> Void = {}) {
+        pendingAlerts.append((alert, onDismiss))
+        presentNextAlert()
+        if pendingAlerts.contains(where: { $0.alert === alert }) {
+            log("Alert waiting for \(hostingWindow == nil ? "the window" : "the current sheet to close") — \(alert.messageText)")
+        }
     }
 
-    /// Present `alert` as a sheet attached to `hostingWindow`, or run it
-    /// app-modally when no window is available. For alerts that need no
-    /// action on dismissal.
-    private func presentWarningAlert(_ alert: NSAlert) {
-        if let window = sheetHostWindow {
-            alert.beginSheetModal(for: window) { _ in }
-        } else {
-            alert.runModal()
+    /// Show the next waiting alert if the window is free. Called when one is
+    /// raised, when a sheet has gone (`syncSheetState`), and when the window arrives.
+    private func presentNextAlert() {
+        guard !pendingAlerts.isEmpty, !isSheetPresented,
+              let window = hostingWindow, window.attachedSheet == nil else { return }
+        let (alert, onDismiss) = pendingAlerts.removeFirst()
+        log("Alert shown — \(alert.messageText): \(alert.informativeText)")
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            self?.log("Alert dismissed — \(alert.messageText)")
+            onDismiss()
         }
     }
 }

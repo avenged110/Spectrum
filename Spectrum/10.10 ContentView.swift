@@ -98,7 +98,7 @@ struct ContentView: View {
             DropTargetView(
                 isTargeted: $isDragTargeted,
                 onDrop: { url in
-                    viewModel.open(url: url)
+                    viewModel.open(url: url, from: "drop on window")
                 }
             )
         )

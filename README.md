@@ -7,7 +7,7 @@ A macOS 15 application for generating audio spectrograms, useful for inspecting 
 - Optionally render spectrograms for other channels and streams in the background when the application is idle to reduce wait times.
 - Decoding is performed by a statically-linked, minimal build of FFmpeg 9.1.
 - Supported codecs: FLAC, ALAC, WavPack, PCM (WAV/AIFF/CAF), DSD, AAC, MP3, AC-3/E-AC-3, DTS/DTS-HD, Dolby TrueHD/MLP, Opus, Vorbis, WMA/WMA Pro/WMA Lossless.
-- Supported container formats: .mkv/.mka/.webm, .mp4/.m4a/.m4v, .mov, .avi, .ts/.m2ts/.mts, .wmv/.wma, .flac, .wv, .wav, .aif/.aiff, .caf, .dsf/.dff, .mp3, .aac, .ac3/.eac3, .dts, .thd/.mlp, .ogg/.oga/.opus.
+- Supported container formats: .mkv/.mka/.webm, .mp4/.m4a/.m4v, .mov, .avi, .ts/.m2ts/.mts, .wmv/.wma/.asf, .flac, .wv, .wav, .aif/.aiff, .caf, .dsf/.dff, .mp3, .aac, .ac3/.eac3, .dts, .thd/.mlp, .ogg/.oga/.opus.
 
 Spek (https://github.com/alexkay/spek, Copyright © 2010–2013 Alexander Kojevnikov and contributors, GPL-3.0) is an excellent application, but the macOS build always felt like a bit of an afterthought and never looked "at home" on the platform. Spectrum aims to be a macOS-focused reimplementation of Spek with a few modern performance improvements tacked-on. That said, support for a few of the more obscure file formats was eschewed in favor of considerably slimming the included FFmpeg build.
 

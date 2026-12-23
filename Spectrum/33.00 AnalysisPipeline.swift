@@ -9,6 +9,7 @@
 
 import Accelerate
 import Foundation
+import os
 import Synchronization
 
 /// A single column of computed dB magnitude data emitted by the pipeline.
@@ -123,6 +124,7 @@ actor AnalysisPipeline: Loggable {
         throttle: PipelineThrottle = .unlimited,
         companionChannels: [Int] = []
     ) -> AsyncStream<PipelineEvent> {
+        let number = Self.runCount.withLock { $0 += 1; return $0 }
         // Use a stored task handle so the continuation's onTermination handler
         // can cancel the inner task when the consumer stops iterating (i.e. when
         // the ViewModel cancels its analysisTask). Without this the unstructured
@@ -134,15 +136,17 @@ actor AnalysisPipeline: Loggable {
         // the closure captures an immutable, Sendable value.
         return AsyncStream { continuation in
             let pipelineTask = Task {
-                await self.runPipeline(
-                    url: url,
-                    settings: settings,
-                    outputWidth: outputWidth,
-                    outputHeight: outputHeight,
-                    throttle: throttle,
-                    companionChannels: companionChannels,
-                    continuation: continuation
-                )
+                await Self.$runNumber.withValue(number) {
+                    await self.runPipeline(
+                        url: url,
+                        settings: settings,
+                        outputWidth: outputWidth,
+                        outputHeight: outputHeight,
+                        throttle: throttle,
+                        companionChannels: companionChannels,
+                        continuation: continuation
+                    )
+                }
             }
             // When the stream's consumer is abandoned or the ViewModel cancels
             // its outer Task, AsyncStream calls onTermination. Cancel the inner
@@ -164,6 +168,17 @@ actor AnalysisPipeline: Loggable {
 
     // MARK: - Private pipeline execution
 
+    /// Numbers the runs for the log: a canceled run or a prefetch can overlap the
+    /// next one, and their lines would be indistinguishable. Shared by every
+    /// pipeline, since the prefetch has one of its own.
+    private static let runCount = OSAllocatedUnfairLock(initialState: 0)
+    @TaskLocal private static var runNumber = 0
+
+    /// Shadows `Loggable`'s, adding the run number.
+    private nonisolated func log(_ message: @autoclosure () -> String, level: LogLevel = .info) {
+        Self.log("#\(Self.runNumber) \(message())", level: level)
+    }
+
     private func runPipeline(
         url: URL,
         settings: SpectrogramSettings,
@@ -173,7 +188,8 @@ actor AnalysisPipeline: Loggable {
         companionChannels: [Int],
         continuation: AsyncStream<PipelineEvent>.Continuation
     ) async {
-        log("Pipeline started — \(url.lastPathComponent) @ \(outputWidth)×\(outputHeight)"
+        let started = ContinuousClock.now
+        log("Pipeline started (\(throttle.isForeground ? "foreground" : "background")) — \(url.lastPathComponent) @ \(outputWidth)×\(outputHeight)"
             + (companionChannels.isEmpty ? "" : ", companion channels \(companionChannels)"))
         do {
             try await runPipelineSteps(
@@ -187,9 +203,10 @@ actor AnalysisPipeline: Loggable {
             )
         } catch {
             let msg = error.localizedDescription
-            log("Error — \(msg)")
+            log("ERROR: \(msg)", level: .error)
             continuation.yield(.error(msg))
         }
+        log("Pipeline ended after \(started.duration(to: .now)).")
         continuation.finish()
     }
 
@@ -353,7 +370,6 @@ actor AnalysisPipeline: Loggable {
         }
         continuation.yield(.complete(magnitudes: result.magnitudes[0],
                                      actualSamples: result.actualSamples))
-        log("Pipeline finished.")
     }
 
     // MARK: - Streaming decode + multi-FFT computation

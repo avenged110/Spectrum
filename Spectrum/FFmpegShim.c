@@ -57,6 +57,11 @@ struct SPKFFmpegDecoder {
     float           *post;            // SPK_TAIL_CHANNELS × SPK_POST_LENGTH
     int              postLength;
     int              passedEnd;       // a frame at or past endPts was decoded
+    // What was skipped or failed, for the log (see SPKFFmpegSegmentReport).
+    int              skippedPackets;
+    int              skippedFrames;
+    int              lastDecodeError;
+    int              readError;
 };
 
 // MARK: - Helpers
@@ -253,8 +258,11 @@ static SPKFFmpegStatus openAndSelect(const char *path, int32_t streamIndex,
     av_log_set_level(AV_LOG_QUIET);
 
     AVFormatContext *fmt = NULL;
-    if (avformat_open_input(&fmt, path, NULL, NULL) < 0) return SPKFFmpegErrorCannotOpen;
-    if (avformat_find_stream_info(fmt, NULL) < 0) {
+    int err = avformat_open_input(&fmt, path, NULL, NULL);
+    if (err < 0) { info->errorCode = err; return SPKFFmpegErrorCannotOpen; }
+    err = avformat_find_stream_info(fmt, NULL);
+    if (err < 0) {
+        info->errorCode = err;
         avformat_close_input(&fmt);
         return SPKFFmpegErrorCannotOpen;
     }
@@ -476,7 +484,9 @@ static int nextFrame(SPKFFmpegDecoder *d) {
             // accept: skipped like a corrupt packet below. The decoder has
             // consumed the bad data, so asking again moves on; the cap only
             // guards against one that would fail forever.
+            d->lastDecodeError = ret;
             if (ret == AVERROR(ENOMEM) || ++errorRun > SPK_MAX_ERROR_RUN) return ret;
+            d->skippedFrames++;
             continue;
         }
 
@@ -487,6 +497,7 @@ static int nextFrame(SPKFFmpegDecoder *d) {
             ret = av_read_frame(d->format, d->packet);
             if (ret < 0) {
                 // EOF or read error: flush the decoder either way.
+                if (ret != AVERROR_EOF) d->readError = ret;
                 d->drained = 1;
                 avcodec_send_packet(d->codec, NULL);
                 break;
@@ -499,6 +510,7 @@ static int nextFrame(SPKFFmpegDecoder *d) {
             av_packet_unref(d->packet);
             // A corrupt packet (ret < 0, not EAGAIN) is skipped rather than
             // treated as fatal — matches what ffmpeg itself does by default.
+            if (ret < 0 && ret != AVERROR(EAGAIN)) { d->skippedPackets++; d->lastDecodeError = ret; }
             break;
         }
     }
@@ -590,7 +602,9 @@ SPKFFmpegDecoder *SPKFFmpegOpenSegment(const char *path, int32_t streamIndex,
                                                                      : SPK_SEGMENT_PREROLL_SECONDS;
         double target = startSeconds - preroll;
         if (target < 0) target = 0;
-        if (av_seek_frame(fmt, -1, (int64_t)(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD) < 0) {
+        int err = av_seek_frame(fmt, -1, (int64_t)(target * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+        if (err < 0) {
+            info->errorCode = err;
             SPKFFmpegClose(d); *status = SPKFFmpegErrorSeekFailed; return NULL;
         }
     }
@@ -610,7 +624,9 @@ SPKFFmpegDecoder *SPKFFmpegOpenSegment(const char *path, int32_t streamIndex,
     }
     d->codec->pkt_timebase = st->time_base;
     d->codec->thread_count = 1;   // decoding already runs on a background task
-    if (avcodec_open2(d->codec, codec, NULL) < 0) {
+    int openError = avcodec_open2(d->codec, codec, NULL);
+    if (openError < 0) {
+        info->errorCode = openError;
         SPKFFmpegClose(d); *status = SPKFFmpegErrorDecodeFailed; return NULL;
     }
 
@@ -627,6 +643,9 @@ SPKFFmpegDecoder *SPKFFmpegOpenSegment(const char *path, int32_t streamIndex,
         return d;
     }
     if (first <= 0) {
+        // Nothing decodable: the read failure if there was one, else what the
+        // decoder said about the last thing it refused.
+        info->errorCode = first < 0 ? first : d->readError ? d->readError : d->lastDecodeError;
         SPKFFmpegClose(d); *status = SPKFFmpegErrorDecodeFailed; return NULL;
     }
     if (d->frame->sample_rate > 0)            info->sampleRate   = d->frame->sample_rate;
@@ -682,6 +701,10 @@ void SPKFFmpegGetSegmentReport(const SPKFFmpegDecoder *d, SPKFFmpegSegmentReport
     r->reachedEndOfStream = d->reachedEOF;
     r->prerollTailLength  = d->tailLength;
     r->postrollLength     = d->postLength;
+    r->skippedPackets     = d->skippedPackets;
+    r->skippedFrames      = d->skippedFrames;
+    r->lastDecodeError    = d->lastDecodeError;
+    r->readError          = d->readError;
 }
 
 int32_t SPKFFmpegPostrollHead(const SPKFFmpegDecoder *d, int32_t channel, float *out, int32_t capacity) {
@@ -760,6 +783,10 @@ int32_t SPKFFmpegIsSegmentable(const char *path) {
         if (memcmp(buf + i, cuesID, 4) == 0) { found = 1; break; }
     free(buf);
     return found;
+}
+
+void SPKFFmpegErrorText(int32_t errorCode, char *out, int32_t capacity) {
+    if (out && capacity > 0) av_strerror(errorCode, out, (size_t)capacity);
 }
 
 const char *SPKFFmpegVersionString(void) {

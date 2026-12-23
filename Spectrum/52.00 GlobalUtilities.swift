@@ -157,3 +157,30 @@ extension BinaryInteger {
         return String(repeating: "0", count: max(0, width - digits.count)) + digits
     }
 }
+
+// MARK: - Memory
+
+/// The app's memory footprint in MB, as Activity Monitor shows it. For the log.
+func memoryFootprintMB() -> Int {
+    var info  = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let result = unsafe withUnsafeMutablePointer(to: &info) { pointer in
+        unsafe pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            unsafe task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return result == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : 0
+}
+
+// MARK: - Log flushing
+
+/// Writes the buffered log to disk as soon as an error is logged, so the error and the
+/// lines leading up to it survive whatever happens next. Everything else keeps
+/// DebugLogKit's buffering, which holds disk writes down.
+struct FlushOnError: LogSink {
+    func receive(line: String, level: LogLevel, category: String?, occurredAt: Date) {
+        // A flush only, despite the name: logging carries on afterward. It runs in a task
+        // of its own, after the line that triggered it has reached the buffer.
+        if level >= .error { Logger.shutdownLogging() }
+    }
+}

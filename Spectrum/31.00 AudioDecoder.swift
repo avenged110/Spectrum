@@ -92,9 +92,12 @@ enum AudioDecoder: Loggable {
     /// milliseconds even for multi-gigabyte files.
     static func checkCompatibility(url: URL) async throws {
         try await Task.detached(priority: .userInitiated) {
+            let started = ContinuousClock.now
             let (status, info) = FFmpegShim.probe(url, streamIndex: 0)
-            log("\(url.lastPathComponent): probe status=\(status.rawValue) codec=\(codecName(of: info)) "
-                + "streams=\(info.decodableStreamCount)/\(info.totalAudioStreamCount)")
+            log("\(url.lastPathComponent): probe status=\(status.rawValue)\(errorNote(info.errorCode)) "
+                + "codec=\(codecName(of: info)) "
+                + "streams=\(info.decodableStreamCount)/\(info.totalAudioStreamCount) "
+                + "size=\(fileSize(of: url)) in \(started.duration(to: .now))")
             try throwIfFailed(status, info: info, url: url)
             // Garbage with a known extension still "opens", as a stream without a
             // rate or channels. So does a sound file whose audio starts late, so
@@ -103,6 +106,8 @@ enum AudioDecoder: Loggable {
                 var opened = info, openStatus = status
                 guard let decoder = FFmpegDecoder(url: url, streamIndex: 0,
                                                   info: &opened, status: &openStatus) else {
+                    log("\(url.lastPathComponent): no rate or channels in the header, and nothing decodes "
+                        + "(status=\(openStatus.rawValue)\(errorNote(opened.errorCode))).")
                     throw DecoderError.cannotOpenFile(url)
                 }
                 decoder.close()
@@ -147,6 +152,8 @@ enum AudioDecoder: Loggable {
             var status = SPKFFmpegOK
             guard let decoder = FFmpegDecoder(url: url, streamIndex: streamIndex,
                                               info: &info, status: &status) else {
+                log("WARNING: \(url.lastPathComponent): stream \(streamIndex) did not decode for its true rate "
+                    + "(status=\(status.rawValue)\(errorNote(info.errorCode))) — using the header's.")
                 return ResolvedAudioInfo(sampleRate: metadataSampleRate, duration: metadataDuration)
             }
             decoder.close()
@@ -504,9 +511,9 @@ enum AudioDecoder: Loggable {
         }
         let elapsed = clock.duration(to: .now)
         if canceled.withLock({ $0 }) {
-            log("segmented decode canceled — \(verifier.delivered) samples delivered in \(elapsed).")
+            log("segmented decode of \(url.lastPathComponent) stream=\(streamIndex) channels=\(channels) canceled — \(verifier.delivered) samples delivered in \(elapsed).")
         } else {
-            log("segmented decode complete — \(verifier.delivered) samples in \(elapsed); "
+            log("segmented decode of \(url.lastPathComponent) stream=\(streamIndex) channels=\(channels) complete — \(verifier.delivered) samples in \(elapsed); "
                 + "\(verifier.boundariesVerified) boundaries verified"
                 + (verifier.compareSamples ? " sample for sample." : " by timestamp."))
         }
@@ -563,6 +570,8 @@ enum AudioDecoder: Loggable {
         let segment: (start: Double, end: Double)? = start > 0 || end > 0 ? (start, end) : nil
         guard let decoder = FFmpegDecoder(url: url, streamIndex: streamIndex, segment: segment,
                                           info: &info, status: &status) else {
+            log("ERROR: \(url.lastPathComponent) stream=\(streamIndex) from \(start.fixed(1)) s did not open "
+                + "(status=\(status.rawValue)\(errorNote(info.errorCode))).", level: .error)
             if status == SPKFFmpegErrorSeekFailed {
                 sink.finish(throwing: DecoderError.decodeFailed(detail: "seek to \(Int(start)) s failed"))
                 return
@@ -576,6 +585,21 @@ enum AudioDecoder: Loggable {
         state?.recordOpening(report: decoder.segmentReport,
                              prerollTails: channels.map { decoder.prerollTail(channel: $0) },
                              sampleRate: Double(info.sampleRate))
+
+        // Skipped audio is heard by nobody and shown nowhere, so record it. A
+        // segment's figures include its warm-up, which its neighbor also decodes.
+        defer {
+            let r = decoder.segmentReport
+            if r.skippedPackets > 0 || r.skippedFrames > 0 {
+                log("WARNING: \(url.lastPathComponent) stream=\(streamIndex) from \(start.fixed(1)) s: skipped "
+                    + "\(r.skippedPackets) corrupt packets and \(r.skippedFrames) corrupt frames"
+                    + "\(errorNote(r.lastDecodeError)).")
+            }
+            if r.readError != 0 {
+                log("ERROR: \(url.lastPathComponent) stream=\(streamIndex) from \(start.fixed(1)) s: reading the "
+                    + "file failed\(errorNote(r.readError)); decoding ended there.", level: .error)
+            }
+        }
 
         // One region of `chunkFrameCount` floats per requested channel.
         var buffer = [Float](repeating: 0, count: chunkFrameCount * channels.count)
@@ -908,6 +932,15 @@ enum AudioDecoder: Loggable {
 
     // MARK: - Helpers
 
+    /// " [FFmpeg's description, code]" for a log line, or nothing for code 0.
+    private static func errorNote(_ code: Int32) -> String {
+        code == 0 ? "" : " [\(FFmpegShim.errorText(code)), \(code)]"
+    }
+
+    private static func fileSize(of url: URL) -> String {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { "\($0) bytes" } ?? "unknown"
+    }
+
     /// Map a shim status onto the `DecoderError` categories the ViewModel handles.
     private static func throwIfFailed(_ status: SPKFFmpegStatus, info: SPKFFmpegStreamInfo, url: URL) throws {
         switch status {
@@ -996,6 +1029,14 @@ private enum FFmpegShim {
 
     static func isSegmentable(_ url: URL) -> Bool {
         unsafe url.withUnsafeFileSystemRepresentation { unsafe SPKFFmpegIsSegmentable($0) } == 1
+    }
+
+    static func errorText(_ code: Int32) -> String {
+        var text = [CChar](repeating: 0, count: 128)
+        unsafe text.withUnsafeMutableBufferPointer {
+            unsafe SPKFFmpegErrorText(code, $0.baseAddress, Int32($0.count))
+        }
+        return String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     /// The shim returns a pointer to a static C string, the one remaining way

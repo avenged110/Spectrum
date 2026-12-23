@@ -27,8 +27,12 @@ struct SpectrumApp: App {
         Logger.bootstrap(.init(
             fileName: "Spectrum.log",
             destination: .userLibraryLogs(subdirectory: "Spectrum"),
-            isEnabled: { Preferences.loggingEnabled }))
+            isEnabled: { Preferences.loggingEnabled },
+            // A whole run can fit inside one second.
+            timestampFormat: "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            sinks: [FlushOnError()]))
         Logger.prepareLogDirectory()
+        AppDelegate.logEnvironment()
         Preferences.removeObsoleteKeys()   // after bootstrap, so the removal is logged
 
         // Must be set before any NSWindow is created.
@@ -43,7 +47,7 @@ struct SpectrumApp: App {
                 .environment(viewModel)
                 // Files opened from Finder ("Open With", a Dock-icon drop) go
                 // through the same path as a drop on the window.
-                .onAppear { appDelegate.fileOpenHandler = { [viewModel] in viewModel.open(url: $0) } }
+                .onAppear { appDelegate.fileOpenHandler = { [viewModel] in viewModel.open(url: $0, from: "Finder or Dock") } }
                 // Let the existing window claim those open events; otherwise
                 // WindowGroup spawns a fresh (empty) window for each one.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
@@ -156,6 +160,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
         // SwiftUI builds no Edit menu (MenuBar empties both of its slots);
         // install AppKit's, which validates against the first responder.
         StandardEditMenu.install(undoRedo: .responderChain)
+
+        // Sleep stretches every duration in the log that spans it.
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(systemWillSleep),
+                              name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(systemDidWake),
+                              name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc private func systemWillSleep(_ notification: Notification) { log("System going to sleep.") }
+    @objc private func systemDidWake(_ notification: Notification)   { log("System woke.") }
+
+    /// What the app is and what it runs on: the first question about any log.
+    static func logEnvironment() {
+        let info    = Bundle.main.infoDictionary
+        let process = ProcessInfo.processInfo
+        log("Launched — Spectrum \(info?["CFBundleShortVersionString"] as? String ?? "?") "
+            + "(\(info?["CFBundleVersion"] as? String ?? "?")), macOS \(process.operatingSystemVersionString), "
+            + "\(process.activeProcessorCount) cores, \(process.physicalMemory >> 30) GB memory, "
+            + "lowPowerMode=\(process.isLowPowerModeEnabled), thermalState=\(process.thermalState.rawValue)")
     }
 
     /// Finder "Open With" / Dock-icon drop. Spectrum analyzes one file at a time,
@@ -180,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, Loggable {
     /// fire-and-forget shutdown would race it and drop the last flush interval's
     /// worth of lines.
     func applicationWillTerminate(_ notification: Notification) {
+        log("Quitting.")   // a log that ends without this line ended in a crash or a kill
         Logger.shutdownLoggingBlocking()
     }
 

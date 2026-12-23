@@ -11,7 +11,8 @@ import Foundation
 import UniformTypeIdentifiers
 
 /// Exports the spectrogram window content (everything below the titlebar) to a PNG file.
-enum Exporter {
+enum Exporter: Loggable {
+    nonisolated static let logTag = "[Exporter]"
 
     // MARK: - PNG write
 
@@ -79,10 +80,12 @@ enum Exporter {
     ///   - window: The window whose content will be captured and whose sheet
     ///             the save panel will be attached to.
     ///   - suggestedName: The default filename shown in the panel.
+    ///   - presentAlert: Shows the alert for a failed export.
     @MainActor
     static func presentSavePanel(
         window: NSWindow,
-        suggestedName: String
+        suggestedName: String,
+        presentAlert: @escaping @MainActor (NSAlert) -> Void
     ) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
@@ -90,7 +93,7 @@ enum Exporter {
         panel.canCreateDirectories = true
 
         panel.beginSheetModal(for: window) { response in
-            guard response == .OK, let url = panel.url else { return }
+            guard response == .OK, let url = panel.url else { log("Export canceled."); return }
 
             // Capture the content view one run-loop turn after the sheet
             // dismisses so the sheet is no longer composited into the snapshot.
@@ -99,21 +102,21 @@ enum Exporter {
             // avoiding the GCD import dependency for this single hop.
             Task { @MainActor in
                 guard let image = captureContentView(of: window) else {
+                    log("ERROR: Export failed — could not capture the window content.", level: .error)
                     let alert = NSAlert()
                     alert.messageText = "Export Failed"
                     alert.informativeText = "Could not capture the window content."
-                    // beginSheetModal is preferred over runModal() inside a
-                    // @MainActor Task: runModal() spins a nested event loop that
-                    // blocks the cooperative executor, while beginSheetModal
-                    // presents the alert asynchronously without blocking.
-                    alert.beginSheetModal(for: window) { _ in }
+                    presentAlert(alert)
                     return
                 }
                 do {
                     try exportPNG(image, to: url)
+                    log("Exported \(url.lastPathComponent) (\(image.width)×\(image.height)).")
                 } catch {
-                    let alert = NSAlert(error: error)
-                    alert.beginSheetModal(for: window) { _ in }
+                    let detail = error as NSError
+                    log("ERROR: Export of \(url.lastPathComponent) failed — \(detail.localizedDescription) "
+                        + "(\(detail.domain) \(detail.code)).", level: .error)
+                    presentAlert(NSAlert(error: error))
                 }
             }
         }

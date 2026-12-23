@@ -52,6 +52,9 @@ typedef struct {
     /// windows are on this timeline: an MPEG-TS stream from a Blu-ray commonly
     /// starts at 600 s, not 0.
     double  startTime;
+    /// FFmpeg's own error code behind a failed probe or open, 0 if it gave none.
+    /// For the log only (see SPKFFmpegErrorText).
+    int32_t errorCode;
 } SPKFFmpegStreamInfo;
 
 /// Opaque decoder handle.
@@ -122,6 +125,14 @@ typedef struct {
     int32_t prerollTailLength;
     /// Samples per channel held by SPKFFmpegPostrollHead.
     int32_t postrollLength;
+    /// Corrupt packets and frames skipped so far, and FFmpeg's error code for the
+    /// last of them. For the log: skipped audio is otherwise invisible.
+    int32_t skippedPackets;
+    int32_t skippedFrames;
+    int32_t lastDecodeError;
+    /// Error code of a read that failed other than by reaching the end of the
+    /// file (a disconnected drive, say), 0 if none. Decoding ends there.
+    int32_t readError;
 } SPKFFmpegSegmentReport;
 
 void SPKFFmpegGetSegmentReport(const SPKFFmpegDecoder *decoder, SPKFFmpegSegmentReport *report);
@@ -168,6 +179,9 @@ int32_t SPKFFmpegRead(SPKFFmpegDecoder *decoder,
 
 /// Release all resources. Safe to call with NULL.
 void SPKFFmpegClose(SPKFFmpegDecoder *decoder);
+
+/// FFmpeg's description of one of its error codes, written into `out`.
+void SPKFFmpegErrorText(int32_t errorCode, char *out, int32_t capacity);
 
 /// Version string of the bundled libavcodec, for the log.
 const char *SPKFFmpegVersionString(void);
