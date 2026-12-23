@@ -155,7 +155,9 @@ enum RulerCalculator {
 
     /// Time axis ticks (seconds).
     ///
-    /// Factors and spacing match Spek's time ruler configuration.
+    /// Factors and spacing match Spek's time ruler configuration, plus steps of
+    /// 2, 5 and 10 hours: past about 11 hours no step of Spek's is wide enough,
+    /// which left the axis with only its two end labels.
     /// `spacing = 2.0`; sample label = "0:00" (representative short label).
     /// The factor list includes 20 s, matching Spek's output for medium-length
     /// tracks (e.g., a 3:13 track produces 20 s intervals).
@@ -173,7 +175,8 @@ enum RulerCalculator {
         let maxUnits = duration.rounded().saturatingInt
         guard maxUnits > 0 else { return [] }
 
-        let factors = [1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600]
+        let factors = [1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600,
+                       7200, 18000, 36000]
 
         var ticks = spekTicks(
             minUnits: 0,
@@ -246,7 +249,8 @@ enum RulerCalculator {
 
     /// Frequency axis ticks (Hz).
     ///
-    /// Factors and spacing match Spek's frequency ruler configuration.
+    /// Factors and spacing match Spek's frequency ruler configuration, plus the
+    /// steps from 50 kHz up that DSD128 and up need (Nyquist ≥ 353 kHz).
     /// `spacing = 1.5`; sample label = "22 kHz".
     /// For a 44.1 kHz file (Nyquist 22050 Hz), this produces 2 kHz intervals.
     @MainActor
@@ -257,7 +261,7 @@ enum RulerCalculator {
         let maxUnits = Int(nyquist.rounded())
         guard maxUnits > 0 else { return [] }
 
-        let factors = [1000, 2000, 5000, 10000, 20000]
+        let factors = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000]
 
         return spekTicks(
             minUnits: 0,

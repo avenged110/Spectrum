@@ -9,6 +9,7 @@
 
 import Accelerate
 import Foundation
+import Synchronization
 
 /// A single column of computed dB magnitude data emitted by the pipeline.
 struct PipelineColumn: Sendable {
@@ -57,6 +58,12 @@ enum PipelineEvent: Sendable {
         default:                    return false
         }
     }
+}
+
+/// Why a run stopped, worded for the user.
+private struct PipelineFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
 }
 
 /// Orchestrates audio decoding and FFT processing.
@@ -151,6 +158,10 @@ actor AnalysisPipeline: Loggable {
     /// 48 kHz, so only a corrupt header reaches it.
     private static let maxPredictedSamples = 1e15
 
+    /// How long a pass may keep collecting audio for a full batch of columns
+    /// once at least one is computable (see `streamingCompute`).
+    private static let batchPatience: Duration = .milliseconds(30)
+
     // MARK: - Private pipeline execution
 
     private func runPipeline(
@@ -165,7 +176,7 @@ actor AnalysisPipeline: Loggable {
         log("Pipeline started — \(url.lastPathComponent) @ \(outputWidth)×\(outputHeight)"
             + (companionChannels.isEmpty ? "" : ", companion channels \(companionChannels)"))
         do {
-            try await runPipelineUnsafe(
+            try await runPipelineSteps(
                 url: url,
                 settings: settings,
                 outputWidth: outputWidth,
@@ -176,13 +187,15 @@ actor AnalysisPipeline: Loggable {
             )
         } catch {
             let msg = error.localizedDescription
-            log("Pipeline top-level error — \(msg)")
+            log("Error — \(msg)")
             continuation.yield(.error(msg))
-            continuation.finish()
         }
+        continuation.finish()
     }
 
-    private func runPipelineUnsafe(
+    /// The run itself. Yields every event but `.error`; a failure is thrown and
+    /// `runPipeline` reports it. Returning without `.complete` means canceled.
+    private func runPipelineSteps(
         url: URL,
         settings: SpectrogramSettings,
         outputWidth: Int,
@@ -193,26 +206,12 @@ actor AnalysisPipeline: Loggable {
     ) async throws {
 
         // ── Step 1: Extract metadata ─────────────────────────────────────────
-        let metadata: AudioMetadata
-        do {
-            metadata = try await AudioDecoder.metadata(for: url, streamIndex: settings.streamIndex)
-            log("Metadata: \(metadata.codec), \(metadata.formattedSampleRate), \(metadata.channelDescription), \(metadata.formattedDuration)")
-        } catch {
-            let msg = error.localizedDescription
-            log("Error — \(msg)")
-            continuation.yield(.error(msg))
-            continuation.finish()
-            return
-        }
-
+        let metadata = try await AudioDecoder.metadata(for: url, streamIndex: settings.streamIndex)
+        log("Metadata: \(metadata.codec), \(metadata.formattedSampleRate), \(metadata.channelDescription), \(metadata.formattedDuration)")
         continuation.yield(.metadata(metadata))
 
         guard outputWidth > 0 && outputHeight > 0 else {
-            let msg = "Invalid output dimensions (\(outputWidth)×\(outputHeight))"
-            log("Error — \(msg)")
-            continuation.yield(.error(msg))
-            continuation.finish()
-            return
+            throw PipelineFailure("Invalid output dimensions (\(outputWidth)×\(outputHeight))")
         }
 
         // ── Step 2: Streaming decode + overlapped multi-FFT averaging ────────
@@ -233,11 +232,7 @@ actor AnalysisPipeline: Loggable {
         )
         let sampleRate = resolved.sampleRate
         guard sampleRate.isFinite, sampleRate > 0 else {
-            let msg = "Unknown sample rate"
-            log("Error — \(msg)")
-            continuation.yield(.error(msg))
-            continuation.finish()
-            return
+            throw PipelineFailure("Unknown sample rate")
         }
 
         // No duration anywhere — not in the stream, the container, or a bitrate
@@ -254,12 +249,9 @@ actor AnalysisPipeline: Loggable {
                 counted = try await Self.countSamples(url: url, streamIndex: settings.streamIndex,
                                                       channel: settings.channelIndex, throttle: throttle)
             } catch {
-                log("Decode error while counting — \(error.localizedDescription)")
-                continuation.yield(.error("Cannot decode audio: \(error.localizedDescription)"))
-                continuation.finish()
-                return
+                throw PipelineFailure("Cannot decode audio: \(error.localizedDescription)")
             }
-            guard let counted else { continuation.finish(); log("Pipeline canceled."); return }
+            guard let counted else { log("Pipeline canceled."); return }
             countedSamples = counted
             duration = Double(counted) / sampleRate
             log("Counted \(counted) samples — duration \(duration.fixed(2))s.")
@@ -300,11 +292,7 @@ actor AnalysisPipeline: Loggable {
         let totalSamples = countedSamples ?? (predictedSamples.isFinite
             ? Int(min(predictedSamples, Self.maxPredictedSamples)) : 0)
         guard totalSamples > 0 else {
-            let msg = "No audio samples found"
-            log("Error — \(msg)")
-            continuation.yield(.error(msg))
-            continuation.finish()
-            return
+            throw PipelineFailure("No audio samples found")
         }
 
         let concurrency = min(ProcessInfo.processInfo.activeProcessorCount, outputWidth)
@@ -326,7 +314,7 @@ actor AnalysisPipeline: Loggable {
         var channels = [settings.channelIndex]
         for c in companionChannels where !channels.contains(c) { channels.append(c) }
 
-        guard let result = await streamingCompute(
+        guard let result = try await streamingCompute(
             url:           url,
             settings:      settings,
             channels:      channels,
@@ -339,20 +327,7 @@ actor AnalysisPipeline: Loggable {
             throttle:      throttle,
             continuation:  continuation
         ) else {
-            // `streamingCompute` returns nil for two reasons:
-            //   1. Task cancellation — the outer ViewModel canceled this run
-            //      (e.g. user opened a new file or switched channels).
-            //   2. Decode error — the decoder failed; in that case streamingCompute
-            //      already emitted a .error event and called continuation.finish()
-            //      internally, so finish() below is a harmless no-op per
-            //      AsyncStream's documented contract (subsequent finish() calls are
-            //      ignored). Either way the pipeline is done.
-            continuation.finish()
-            if Task.isCancelled {
-                log("Pipeline canceled.")
-            } else {
-                log("Pipeline stopped (decode error reported via stream).")
-            }
+            log("Pipeline canceled.")
             return
         }
 
@@ -378,7 +353,6 @@ actor AnalysisPipeline: Loggable {
         }
         continuation.yield(.complete(magnitudes: result.magnitudes[0],
                                      actualSamples: result.actualSamples))
-        continuation.finish()
         log("Pipeline finished.")
     }
 
@@ -404,7 +378,7 @@ actor AnalysisPipeline: Loggable {
     /// mapping is correct regardless of what the file's headers declared;
     /// `coveredSamples` is the count the returned columns were laid out over
     /// (`actualSamples` after such a recompute, `totalSamples` otherwise).
-    /// Emits an `.error` event and returns `nil` on decode failure.
+    /// Throws on decode failure.
     ///
     /// ## Memory: a sliding window, not the whole track
     /// Columns are computed strictly left to right, so once column `c` is
@@ -432,7 +406,7 @@ actor AnalysisPipeline: Loggable {
         throttle: PipelineThrottle,
         continuation: AsyncStream<PipelineEvent>.Continuation,
         isRecompute: Bool = false
-    ) async -> (magnitudes: [[[Float]]], actualSamples: Int, coveredSamples: Int)? {
+    ) async throws -> (magnitudes: [[[Float]]], actualSamples: Int, coveredSamples: Int)? {
 
         // The decoded samples not yet consumed: one array per channel slot, all the same
         // length. `base` is the stream index of `samples[0]`: every index below is
@@ -451,14 +425,7 @@ actor AnalysisPipeline: Loggable {
                                         count: channels.count)
 
         var decodeFinished    = false
-        var decodeError: (any Error)?
         var nextColumn        = 0
-        var decodingEventSent = false
-
-        let firstColThreshold = AnalysisPipeline.computableThreshold(
-            col: 0, totalSamples: totalSamples, columnCount: columnCount,
-            fftSize: fftSize, hop: hop
-        )
 
         let decodeStream = AudioDecoder.streamingDecode(
             url: url,
@@ -466,32 +433,23 @@ actor AnalysisPipeline: Loggable {
             streamIndex: settings.streamIndex,
             throttle:    throttle
         )
-        var streamIterator        = decodeStream.makeAsyncIterator()
-        let decodingEventDeadline = ContinuousClock.now + .milliseconds(300)
+        var streamIterator = decodeStream.makeAsyncIterator()
 
-        // ── I/O draining chunk limit ──────────────────────────────────────────
-        //
-        // Two distinct chunk-read limits govern how many decode chunks are
-        // consumed per loop pass:
-        //
-        //   • `ioFillLimit` — used while waiting for the first computable column.
-        //     A larger value drains the I/O stream more aggressively, reducing
-        //     the time before the first batch of FFT columns can fire.
-        //     Set to `max(concurrency * 4, 16)` so that on a 10-core machine
-        //     we pre-fill at least 40 chunks (≈ 2.6 M frames) before checking
-        //     computableCeil, rather than stopping at 10 and yielding to the
-        //     cooperative thread pool. The drain stops early the moment column 0
-        //     becomes computable, though: for a slow codec (6-channel TrueHD
-        //     decodes about five times slower than AC-3) waiting for the full
-        //     limit left the window blank for several hundred milliseconds
-        //     after everything needed for the first column had already arrived.
-        //
-        //   • `ioSteadyLimit` — used once columns are being computed (steady
-        //     state). Kept equal to `concurrency` so the decode loop and the
-        //     FFT batch remain roughly balanced and the pipeline does not buffer
-        //     more audio than necessary. This matches the original behavior.
-        let ioFillLimit   = max(concurrency * 4, 16)
-        let ioSteadyLimit = concurrency
+        // Emit .decoding once if no column is ready 300 ms from now. A timer of
+        // its own, because the loop below sits in `next()` for as long as the
+        // decoder delivers nothing — exactly when the event is needed. The flag
+        // is set before the first `.progress`, and the event is yielded under
+        // its lock, so .decoding can never follow a column.
+        let columnsStarted = Mutex(false)
+        let stallTimer = isRecompute ? nil : Task {
+            guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+            columnsStarted.withLock { started in
+                guard !started else { return }
+                continuation.yield(.decoding)
+                log("Decode stall detected — emitting .decoding event.")
+            }
+        }
+        defer { stallTimer?.cancel() }
 
         // How far the decoded count may stray from `totalSamples` before the
         // columns are recomputed over the real count: 1 s of audio, so rounding
@@ -512,33 +470,34 @@ actor AnalysisPipeline: Loggable {
             // transformed, so the length check can decide whether to recompute.
             if nextColumn == columnCount { break }
 
-            // Select the appropriate chunk limit for this pass.
-            // While no columns are yet computable (still filling the initial
-            // sample buffer), drain more chunks per pass to minimize latency
-            // before the first FFT batch fires. Once steady-state is reached
-            // (nextColumn > 0), switch to the balanced limit.
-            let chunkLimit = nextColumn == 0 ? ioFillLimit : ioSteadyLimit
-
-            // Drain up to `chunkLimit` decode chunks per pass.
-            var chunksConsumedThisPass = 0
-            while !decodeFinished && chunksConsumedThisPass < chunkLimit {
-                let nextChunk: AudioDecoder.Chunk?
+            // Take audio until a full batch of columns is computable, so every
+            // core gets one: a column of a long file spans more than a million
+            // samples, and computing each as soon as it is covered left all but
+            // one core idle. A decoder too slow for that is not waited for:
+            // after `batchPatience` whatever is computable goes ahead. The very
+            // first column goes as soon as it can, so the graph starts filling.
+            let batchWidth  = throttle.fftConcurrency(preferred: concurrency)
+            let lastInBatch = min(nextColumn + batchWidth, columnCount) - 1
+            let oneColumn   = AnalysisPipeline.computableThreshold(
+                col: nextColumn, totalSamples: totalSamples,
+                columnCount: columnCount, fftSize: fftSize, hop: hop)
+            let fullBatch   = nextColumn == 0 ? oneColumn : AnalysisPipeline.computableThreshold(
+                col: lastInBatch, totalSamples: totalSamples,
+                columnCount: columnCount, fftSize: fftSize, hop: hop)
+            let deadline    = ContinuousClock.now + Self.batchPatience
+            while !decodeFinished, decodedEnd() < fullBatch,
+                  decodedEnd() < oneColumn || ContinuousClock.now < deadline {
                 do {
-                    nextChunk = try await streamIterator.next()
-                } catch {
-                    decodeError    = error
-                    decodeFinished = true
-                    break
-                }
-                if let chunk = nextChunk {
-                    for slot in samples.indices where slot < chunk.count {
-                        samples[slot].append(contentsOf: chunk[slot])
+                    if let chunk = try await streamIterator.next() {
+                        for slot in samples.indices where slot < chunk.count {
+                            samples[slot].append(contentsOf: chunk[slot])
+                        }
+                    } else {
+                        decodeFinished = true
                     }
-                    chunksConsumedThisPass += 1
-                    if nextColumn == 0 && decodedEnd() >= firstColThreshold { break }
-                } else {
-                    decodeFinished = true
-                    break
+                } catch {
+                    if Task.isCancelled { return nil }
+                    throw PipelineFailure("Cannot decode audio: \(error.localizedDescription)")
                 }
             }
 
@@ -547,24 +506,9 @@ actor AnalysisPipeline: Loggable {
             // and the recompute below replaces them all anyway. Stop here: for
             // a grossly overstated header each of those columns spans millions
             // of zero-padded windows.
-            if !isRecompute, decodeFinished, decodeError == nil,
+            if !isRecompute, decodeFinished,
                totalSamples - decodedEnd() > mismatchThreshold {
                 break
-            }
-
-            // Emit .decoding once if the decoder stalls before column 0 is ready.
-            // Guard on `!decodingEventSent` first so the clock read is skipped
-            // entirely after the event has already been emitted — the condition
-            // is evaluated on every loop iteration, and `ContinuousClock.now`
-            // is not free on high-frequency loops.
-            if !isRecompute &&
-               !decodingEventSent &&
-               nextColumn == 0 &&
-               decodedEnd() < firstColThreshold &&
-               ContinuousClock.now >= decodingEventDeadline {
-                continuation.yield(.decoding)
-                decodingEventSent = true
-                log("Decode stall detected — emitting .decoding event.")
             }
 
             // Scan forward to find how many columns are now fully computable.
@@ -582,11 +526,6 @@ actor AnalysisPipeline: Loggable {
                     ceil += 1
                 }
                 computableCeil = ceil
-            }
-
-            if computableCeil <= nextColumn {
-                if chunksConsumedThisPass == 0 { await Task.yield() }
-                continue
             }
 
             // ── Dispatch FFT batch ────────────────────────────────────────────
@@ -649,6 +588,7 @@ actor AnalysisPipeline: Loggable {
                 // Emit magnitude data only — no image rendering in the pipeline.
                 // A recompute pass reports its columns all at once (the caller).
                 if !isRecompute {
+                    if batchStart == 0 { columnsStarted.withLock { $0 = true } }
                     let fraction = Double(batchEnd) / Double(columnCount)
                     let columns  = batchResults.map { PipelineColumn(index: $0.col, magnitudes: $0.magnitudes[0]) }
                     continuation.yield(.progress(fraction: fraction, columns: columns))
@@ -689,13 +629,6 @@ actor AnalysisPipeline: Loggable {
         // A canceled run's decode stream ends early, which would otherwise read
         // as a truncated file and start a recompute decode nobody wants.
         if Task.isCancelled { return nil }
-
-        if let err = decodeError {
-            log("Decode error — \(err.localizedDescription)")
-            continuation.yield(.error("Cannot decode audio: \(err.localizedDescription)"))
-            continuation.finish()
-            return nil
-        }
 
         // Every column was computed before the decoder reached the end: the
         // header understates the length (an estimated duration, a stale frame
@@ -763,7 +696,7 @@ actor AnalysisPipeline: Loggable {
             // with the columns laid out over what actually exists. The same
             // column computation over the same samples, so the result is the
             // same as recomputing from a kept buffer.
-            guard let corrected = await streamingCompute(
+            guard let corrected = try await streamingCompute(
                 url: url, settings: settings, channels: channels, fftSize: fftSize, hop: hop,
                 columnCount: columnCount, totalSamples: actualSamples,
                 sampleRate: sampleRate, concurrency: concurrency, throttle: throttle,

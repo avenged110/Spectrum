@@ -360,8 +360,8 @@ final class StandardEditMenu: NSObject, NSMenuDelegate {
     private func populate(_ menu: NSMenu) {
         menu.removeAllItems()
         if case .responderChain = undoRedo {
-            menu.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
-            menu.addItem(NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"))
+            menu.addItem(NSMenuItem(title: "Undo", action: #selector(MenuBarKitUndoActions.undo(_:)), keyEquivalent: "z"))
+            menu.addItem(NSMenuItem(title: "Redo", action: #selector(MenuBarKitUndoActions.redo(_:)), keyEquivalent: "Z"))
             menu.addItem(.separator())
         }
         menu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
@@ -667,4 +667,16 @@ extension NSMenu {
                     == modifiers.intersection(.deviceIndependentFlagsMask)
         }
     }
+}
+
+// MARK: - Undo Actions
+
+/// Declares the responder-chain actions `undo:` and `redo:` so the Edit menu can name them
+/// with `#selector`, which the compiler checks, instead of building a `Selector` from a
+/// string. AppKit implements them (on NSResponder subclasses and the window's undo
+/// manager) without exposing them to Swift. Never instantiated; it only spells
+/// the selectors.
+private final class MenuBarKitUndoActions: NSObject {
+    @objc func undo(_ sender: Any?) {}
+    @objc func redo(_ sender: Any?) {}
 }

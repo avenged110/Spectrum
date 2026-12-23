@@ -18,7 +18,7 @@ import UniformTypeIdentifiers
 enum AnalysisState: Equatable {
     case idle
     case decoding                       // decode stall — show indeterminate spinner
-    case analyzing(progress: Double)
+    case analyzing
     case complete
     case error(String)
 }
@@ -50,9 +50,8 @@ enum AnalysisState: Equatable {
 @MainActor
 final class DisplayLinkDriver {
 
-    /// Called on every display-link tick. Receives the timestamp of the current
-    /// frame and the duration of the previous frame (both in seconds).
-    var onTick: ((CFTimeInterval, CFTimeInterval) -> Void)?
+    /// Called on every display-link tick.
+    var onTick: (() -> Void)?
 
     private var displayLink: CADisplayLink?
 
@@ -64,7 +63,7 @@ final class DisplayLinkDriver {
     private final class Target: NSObject {
         weak var driver: DisplayLinkDriver?
         @objc func tick(_ link: CADisplayLink) {
-            driver?.onTick?(link.timestamp, link.duration)
+            driver?.onTick?()
         }
     }
     private var target: Target?
@@ -233,7 +232,8 @@ final class SpectrogramViewModel: Loggable {
     /// and "ß" are typed, and menu key equivalents are matched before text
     /// input — so typing either into the Save panel's filename switched the
     /// channel or stream (and the export then captured a different
-    /// spectrogram). A disabled item lets the keystroke through to the field.
+    /// spectrogram). Disabling alone would not help, since AppKit consumes a
+    /// disabled item's shortcut too: the menu bar drops the shortcuts as well.
     private(set) var isSheetPresented = false
 
     @ObservationIgnored private var sheetObservers: [any NSObjectProtocol] = []
@@ -419,7 +419,7 @@ final class SpectrogramViewModel: Loggable {
 
     init() {
         self.settings = SpectrogramSettings()
-        displayLink.onTick = { [weak self] _, _ in
+        displayLink.onTick = { [weak self] in
             self?.renderPendingColumns()
         }
         let initMsg = "ViewModel initialized. "
@@ -441,9 +441,9 @@ final class SpectrogramViewModel: Loggable {
     /// open panel, or any future caller).
     ///
     /// Runs a lightweight compatibility pre-check *before* mutating any view state.
-    /// If the file contains only incompatible audio streams, the appropriate alert
-    /// is presented immediately and the current file/spectrogram is left completely
-    /// undisturbed. Only after a clean compatibility check does this method clear
+    /// If the file cannot be opened or holds no audio stream the app can decode, the
+    /// appropriate alert is presented immediately and the current file/spectrogram is
+    /// left completely undisturbed. Only after a clean compatibility check does this method clear
     /// the existing state and begin analysis.
     func open(url: URL) {
         log("open(url:) — \(url.lastPathComponent)")
@@ -460,29 +460,16 @@ final class SpectrogramViewModel: Loggable {
                 log("open(url:) — \(url.lastPathComponent) superseded by a later open; ignored.")
                 return
             }
-            do {
-                try probe.get()
-            } catch let decoderError as AudioDecoder.DecoderError {
-                switch decoderError {
-                case .unsupportedContainer(let container):
-                    Self.log("Unsupported container for \(url.lastPathComponent) — \(container)")
-                    presentAlert(.unsupportedContainer(container))
-                    return
-                case .incompatibleStreams(let formats):
-                    Self.log("Incompatible streams for \(url.lastPathComponent) — \(formats)")
-                    presentAlert(.incompatibleStreams(formats))
-                    return
-                default:
-                    // Any other DecoderError: fall through to the pipeline,
-                    // which will surface it as a processing error.
-                    Self.log("checkCompatibility: unexpected DecoderError — \(decoderError.localizedDescription)")
+            if case .failure(let error) = probe {
+                Self.log("Cannot open \(url.lastPathComponent) — \(error.localizedDescription)")
+                switch error {
+                case AudioDecoder.DecoderError.unsupportedContainer: presentAlert(.unsupportedContainer)
+                case AudioDecoder.DecoderError.incompatibleStreams:  presentAlert(.incompatibleStreams)
+                default: presentAlert(.cannotOpen(error.localizedDescription))
                 }
-            } catch {
-                // Non-DecoderError: fall through and let the pipeline handle it.
-                Self.log("checkCompatibility: unexpected error — \(error.localizedDescription)")
+                return
             }
-            // Compatibility check passed (or a non-fatal probe error occurred).
-            // Clear state and begin analysis.
+            // Compatibility check passed. Clear state and begin analysis.
             analyze(url: url)
         }
     }
@@ -683,32 +670,10 @@ final class SpectrogramViewModel: Loggable {
                 canChooseFiles: true,
                 canChooseDirectories: false,
                 allowsMultipleSelection: false,
-                allowedContentTypes: [
-                    .audio, .mpeg4Audio, .wav, .aiff, .mp3,
-                    // M4V, MOV, and MP4 are video container types in the UTType
-                    // system — they do not conform to .audio or .mpeg4Audio, so
-                    // they must be listed explicitly to appear in the open panel.
-                    UTType(filenameExtension: "m4v") ?? .data,
-                    UTType(filenameExtension: "mov") ?? .data,
-                    UTType(filenameExtension: "mp4") ?? .data,
-                    // Containers demuxed by the bundled FFmpeg build that have
-                    // no audio-conforming UTType of their own.
-                    UTType(filenameExtension: "mkv") ?? .data,
-                    UTType(filenameExtension: "mka") ?? .data,
-                    UTType(filenameExtension: "webm") ?? .data,
-                    UTType(filenameExtension: "avi") ?? .data,
-                    UTType(filenameExtension: "wmv") ?? .data,
-                    UTType(filenameExtension: "wma") ?? .data,
-                    UTType(filenameExtension: "dts") ?? .data,
-                    UTType(filenameExtension: "thd") ?? .data,
-                    UTType(filenameExtension: "mlp") ?? .data,
-                    UTType(filenameExtension: "wv") ?? .data,
-                    UTType(filenameExtension: "dsf") ?? .data,
-                    UTType(filenameExtension: "dff") ?? .data,
-                    UTType(filenameExtension: "ts") ?? .data,
-                    UTType(filenameExtension: "m2ts") ?? .data,
-                    UTType(filenameExtension: "mts") ?? .data,
-                ],
+                // `.audio` covers most formats; the list adds the video containers
+                // and anything whose type does not conform to it.
+                allowedContentTypes: [.audio] + AudioDecoder.supportedExtensions.sorted()
+                    .compactMap { UTType(filenameExtension: $0) },
                 title: "Select File",
                 message: "Select a file containing at least one compatible audio stream.",
                 prompt: "Select"
@@ -900,7 +865,7 @@ final class SpectrogramViewModel: Loggable {
             // first appearance happen on the exact same display-link frame,
             // eliminating the one-frame gap where neither is visible.
             if analysisState == .decoding {
-                analysisState = .analyzing(progress: 0)
+                analysisState = .analyzing
             }
 
             spectrogramImage = image
@@ -1022,7 +987,7 @@ final class SpectrogramViewModel: Loggable {
             }
         }
 
-        analysisState = .analyzing(progress: 0)
+        analysisState = .analyzing
 
         let capturedSettings  = settings
         let capturedEffective = effective
@@ -1360,7 +1325,7 @@ final class SpectrogramViewModel: Loggable {
             analysisState = .decoding
             log(".decoding stall — spinner shown.")
 
-        case .progress(let fraction, let columns):
+        case .progress(_, let columns):
             if completionPending {
                 log("WARNING: .progress after .complete — ignored.")
                 return
@@ -1377,13 +1342,6 @@ final class SpectrogramViewModel: Loggable {
             // renderPendingColumns(), which applies it at the exact moment
             // the first image is written to spectrogramImage — guaranteeing
             // the overlay fade-out and the bitmap appearance are simultaneous.
-            //
-            // For subsequent .progress events (where analysisState is already
-            // .analyzing) this guard is a no-op and the fraction update applies
-            // immediately as before.
-            if analysisState != .decoding {
-                analysisState = .analyzing(progress: fraction)
-            }   // else: let renderPendingColumns() do the transition
 
         case .complete(let magnitudes, _):
             // The bar and rulers must describe the run just cached. They
@@ -1652,20 +1610,19 @@ final class SpectrogramViewModel: Loggable {
 
     // MARK: - Error presentation
 
-    /// The two distinct categories of error the app can surface to the user.
+    /// The errors the app can surface to the user. All but `processing` refuse
+    /// a file before it is opened, and must NOT disturb any existing state.
     private enum AppError {
         /// The file's container format is not supported at all.
-        /// `container` is the human-readable container name (e.g. "MKV"), used
-        /// for logging. The user-facing alert shows a fixed message regardless.
-        /// Displaying this alert must NOT disturb any existing state.
-        case unsupportedContainer(String)
+        case unsupportedContainer
 
         /// The container is supported but every audio stream uses an
-        /// incompatible codec. `formats` carries the codec name(s) found (may
-        /// be empty if the codec could not be identified), used for logging.
-        /// The user-facing alert shows a fixed message regardless.
-        /// Displaying this alert must NOT disturb any existing state.
-        case incompatibleStreams([String])
+        /// incompatible codec.
+        case incompatibleStreams
+
+        /// The file is unreadable or damaged, or holds no audio at all; the
+        /// message says which.
+        case cannotOpen(String)
 
         /// A fatal error encountered during decoding or rendering.
         /// Displaying this alert MUST be followed by a full state reset.
@@ -1678,6 +1635,8 @@ final class SpectrogramViewModel: Loggable {
     ///   supported at this time." Returns the user to prior state unchanged.
     /// - **`incompatibleStreams`**: fixed message — "The file does not contain a
     ///   compatible audio stream." Returns the user to prior state unchanged.
+    /// - **`cannotOpen`**: shows the decoder's message. Returns the user to prior
+    ///   state unchanged.
     /// - **`processing`**: shows the pipeline error message and resets the
     ///   ViewModel to idle after the user dismisses the alert.
     private func presentAlert(_ error: AppError) {
@@ -1689,15 +1648,16 @@ final class SpectrogramViewModel: Loggable {
         case .unsupportedContainer:
             alert.messageText     = "Compatibility Error"
             alert.informativeText = "This file's format is not supported at this time."
-            // `.unsupportedContainer` and `.incompatibleStreams` both show a
-            // static message and return the user to their prior state unchanged.
-            // The presentation logic is identical for both cases; no reset is
-            // needed on dismissal, so the sheet callback is an empty no-op.
             presentWarningAlert(alert)
 
         case .incompatibleStreams:
             alert.messageText     = "Compatibility Error"
             alert.informativeText = "The file does not contain a compatible audio stream."
+            presentWarningAlert(alert)
+
+        case .cannotOpen(let message):
+            alert.messageText     = "Cannot Open File"
+            alert.informativeText = message
             presentWarningAlert(alert)
 
         case .processing(let message):
@@ -1745,11 +1705,8 @@ final class SpectrogramViewModel: Loggable {
     }
 
     /// Present `alert` as a sheet attached to `hostingWindow`, or run it
-    /// app-modally when no window is available. Used for warning alerts
-    /// that require no action on dismissal (unsupported container,
-    /// incompatible streams). Extracted to eliminate the identical
-    /// `if let window / else` branch that was duplicated for each of
-    /// those two cases in the former `presentAlert` implementation.
+    /// app-modally when no window is available. For alerts that need no
+    /// action on dismissal.
     private func presentWarningAlert(_ alert: NSAlert) {
         if let window = sheetHostWindow {
             alert.beginSheetModal(for: window) { _ in }

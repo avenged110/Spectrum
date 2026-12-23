@@ -58,7 +58,7 @@ struct SpectrumMenuBar: Commands {
 
         // ── Application menu ──────────────────────────────────────────────────
         Group {
-            AppInfoCommands(appName: "Spectrum")
+            AppInfoCommands(appName: "Spectrum") { AboutPanel.show() }
             AppSettingsCommands {
                 NotificationCenter.default.post(name: .openSpectrumSettings, object: nil)
             }

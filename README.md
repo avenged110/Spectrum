@@ -5,7 +5,7 @@ A macOS 15 application for generating audio spectrograms, useful for inspecting 
 - Export the rendered spectrogram to a PNG file.
 - Optionally clamp the frequency axis scale to a specific value, regardless of the input file's own sampling frequency.
 - Optionally render spectrograms for other channels and streams in the background when the application is idle to reduce wait times.
-- Decoding is performed by a statically-linked, minimal build of FFmpeg 9.0.2.
+- Decoding is performed by a statically-linked, minimal build of FFmpeg 9.1.
 - Supported codecs: FLAC, ALAC, WavPack, PCM (WAV/AIFF/CAF), DSD, AAC, MP3, AC-3/E-AC-3, DTS/DTS-HD, Dolby TrueHD/MLP, Opus, Vorbis, WMA/WMA Pro/WMA Lossless.
 - Supported container formats: .mkv/.mka/.webm, .mp4/.m4a/.m4v, .mov, .avi, .ts/.m2ts/.mts, .wmv/.wma, .flac, .wv, .wav, .aif/.aiff, .caf, .dsf/.dff, .mp3, .aac, .ac3/.eac3, .dts, .thd/.mlp, .ogg/.oga/.opus.
 
@@ -46,6 +46,6 @@ Spectrum is free software, licensed under the GNU General Public License, versio
 
 Spectrum is a modern, macOS-focused reimplementation of Spek (https://github.com/alexkay/spek, Copyright © 2010–2013 Alexander Kojevnikov and contributors, GPL-3.0). Its palette and ruler layout are adapted from Spek; the palette is Spek's modified version of Dan Bruton's visible-spectrum algorithm. Spectrum is not affiliated with, endorsed by, or supported by these authors.
 
-Spectrum contains code of FFmpeg 9.0.2 (https://ffmpeg.org), licensed under the GNU Lesser General Public License, version 2.1 or later, and statically linked. The build uses neither `--enable-gpl` nor `--enable-nonfree`. The LGPL text is included as `COPYING.LGPLv2.1` in the `NOTICES` folder and in the app. FFmpeg's libavcodec includes DCT code derived from the Independent JPEG Group's library. The source of the FFmpeg release used is available from https://ffmpeg.org.
+Spectrum contains code of FFmpeg 9.1 (https://ffmpeg.org), licensed under the GNU Lesser General Public License, version 2.1 or later, and statically linked. The build uses neither `--enable-gpl` nor `--enable-nonfree`. The LGPL text is included as `COPYING.LGPLv2.1` in the `NOTICES` folder and in the app. FFmpeg's libavcodec includes DCT code derived from the Independent JPEG Group's library. The source of the FFmpeg release used is available from https://ffmpeg.org.
 
 The notices for Spek and FFmpeg are reproduced in the `NOTICES` folder and in the app's Credits.

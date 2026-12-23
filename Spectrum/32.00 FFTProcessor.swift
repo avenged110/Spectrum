@@ -99,7 +99,7 @@ private enum FFTProcessorCache {
 /// pair.
 ///
 /// ## Scratch buffers
-/// `process(_:into:)` is called thousands of times per file. To avoid heap
+/// `process` is called thousands of times per file. To avoid heap
 /// allocations on every call, the five intermediate buffers it needs
 /// (`evenPart`, `oddPart`, `realPart`, `imagPart`, `powerBuf`) are allocated
 /// once at init time and reused across calls. `FFTProcessor` is therefore not
@@ -173,8 +173,6 @@ final class FFTProcessor {
     private let transform:  vDSP.DiscreteFourierTransform<Float>
     private let evenWindow: [Float]
     private let oddWindow:  [Float]
-    // Pre-computed normalization scalar; retained for documentation parity.
-    private let normalizeScale: Float
 
     // Per-instance scratch buffers — allocated once, reused every process() call.
     // Eliminates five heap allocations per FFT window in the hot path.
@@ -217,11 +215,11 @@ final class FFTProcessor {
         self.transform      = entry.transform.dft
         self.evenWindow     = entry.evenWindow
         self.oddWindow      = entry.oddWindow
-        self.normalizeScale = Float(1.0) / (4.0 * Float(clampedSize) * Float(clampedSize))
+        let normalizeScale  = Float(1.0) / (4.0 * Float(clampedSize) * Float(clampedSize))
 
         // Pre-compute fused-pass constants.
-        self.floorBeforeScale = Float(1e-20) / self.normalizeScale
-        self.dbRef            = Float(1.0)   / self.normalizeScale
+        self.floorBeforeScale = Float(1e-20) / normalizeScale
+        self.dbRef            = Float(1.0)   / normalizeScale
 
         // Allocate scratch buffers once for the lifetime of this instance.
         self.evenPart = [Float](repeating: 0, count: clampedSize / 2)
@@ -233,19 +231,9 @@ final class FFTProcessor {
 
     // MARK: - Public
 
-    /// Compute the windowed FFT of `samples` and write `bandCount` dB magnitude
-    /// values into the caller-supplied `output` buffer (must be exactly
-    /// `bandCount` elements). Reuses pre-allocated scratch buffers; no heap
-    /// allocation occurs after the first call.
-    ///
-    /// If `samples.count` does not equal `fftSize`, the input is zero-padded
-    /// or truncated.
-    func process(_ samples: [Float], into output: inout [Float]) {
-        process(samples, base: 0, start: 0, available: samples.count, into: &output)
-    }
-
     /// Compute the windowed FFT of the `fftSize` samples starting at stream
-    /// index `start`, read in place from `source` — whose first element is
+    /// index `start` and write `bandCount` dB magnitude values into `output`
+    /// (which must hold exactly that many). The samples are read in place from `source` — whose first element is
     /// stream index `base` — with every sample outside `[0, available)`
     /// taken as zero (zero-padding at the stream's edges).
     ///

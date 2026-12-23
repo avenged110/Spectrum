@@ -4,7 +4,7 @@
 // Implementation of the minimal FFmpeg bridge declared in FFmpegShim.h. Demuxes with libavformat,
 // decodes with libavcodec, and converts whatever sample format the decoder emits (U8/S16/S32/FLT/DBL,
 // planar or interleaved) to mono Float32 for a single requested channel itself; libswresample is
-// linked only because the Opus decoder requires it internally.
+// linked only because the Opus and DSD decoders use it internally.
 
 #include "FFmpegShim.h"
 
@@ -414,9 +414,14 @@ static int keepPostroll(SPKFFmpegDecoder *d) {
 
 // MARK: - Decode loop
 
+/// Decode errors in a row, without a single frame between them, after which
+/// the stream counts as undecodable.
+#define SPK_MAX_ERROR_RUN 10000
+
 /// Pull the next decoded frame into `d->frame`. Returns 1 if a frame is
 /// available, 0 at end of stream, <0 on error.
 static int nextFrame(SPKFFmpegDecoder *d) {
+    int errorRun = 0;
     for (;;) {
         if (d->finished) return 0;
 
@@ -466,9 +471,13 @@ static int nextFrame(SPKFFmpegDecoder *d) {
         if (ret == AVERROR_EOF) { d->finished = 1; d->reachedEOF = !d->passedEnd; return 0; }
         if (ret != AVERROR(EAGAIN)) {
             // A decode error in the post-roll only cuts the post-roll short.
-            if (!d->passedEnd) return ret;
-            d->finished = 1;
-            return 0;
+            if (d->passedEnd) { d->finished = 1; return 0; }
+            // Elsewhere it is a corrupt frame inside a packet the decoder did
+            // accept: skipped like a corrupt packet below. The decoder has
+            // consumed the bad data, so asking again moves on; the cap only
+            // guards against one that would fail forever.
+            if (ret == AVERROR(ENOMEM) || ++errorRun > SPK_MAX_ERROR_RUN) return ret;
+            continue;
         }
 
         // Decoder needs input.

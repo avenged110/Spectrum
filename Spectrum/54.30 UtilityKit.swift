@@ -2,11 +2,12 @@
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
 /// Drop-in SwiftUI/AppKit utilities: an NSScrollView-backed scroll view, an async NSOpenPanel
-/// presenter, the field-edge chrome for boxed surfaces, a path bar, and glyph badges.
+/// presenter, the field-edge chrome for boxed surfaces, a path bar, glyph badges, a fast
+/// About panel, and Apple's private SF Symbols with a public fallback.
 ///
 /// STANDARDIZED SWIFTUI/APPKIT UTILITIES — one file, drop into any project.
 ///
-/// Five pieces, with every per-app constant a defaulted parameter:
+/// Seven pieces, with every per-app constant a defaulted parameter:
 ///
 ///   1. AppKitScrollView — an NSScrollView-backed replacement for SwiftUI's ScrollView.
 ///   2. SharedOpenPanel  — `OpenPanelPresenter`, an async NSOpenPanel-as-a-sheet helper.
@@ -15,6 +16,11 @@
 ///   4. PathBar          — `PathBarView`, `PathBarChrome` and the `.toolTip(_:)` modifier it uses.
 ///   5. GlyphBadge       — `GlyphBadge`, `SymbolBadge` (animated) and `GlyphBadgeView` (AppKit):
 ///                         a filled, shadowed circle with a shadowed glyph centered on it.
+///   6. AboutPanel       — `AboutPanel.show()`: the standard About panel, with the bundled
+///                         `Credits.html` read natively instead of through WebKit.
+///   7. PrivateSymbol    — `PrivateSymbol.image(_:fallback:)` and `.nsImage(_:fallback:)`: a glyph
+///                         from Apple's private symbol set (CoreGlyphsPrivate), or a public
+///                         SF Symbol when this system doesn't have it.
 ///
 /// Only the path bar depends on another piece (the field edge), and nothing here depends on
 /// the other shared files.
@@ -52,6 +58,10 @@
 ///
 ///   OpenPanelPresenter.defaults.directory = .applications  // to browse for app bundles
 ///
+/// About panel — from the About menu item's action:
+///
+///   AppInfoCommands(appName: "MyApp") { AboutPanel.show() }  // MenuBarKit's About item
+///
 /// Field edge:
 ///
 ///   content.fieldEdgeChrome()                                   // plate, outline, shadow
@@ -63,6 +73,7 @@
 /// Path bar:
 ///
 ///   PathBarView(url: folder, isUnavailable: !exists)            // a location
+///   PathBarView(url: folder, fill: .contrasting)                // in a card or settings-table row
 ///   PathBarView(pathComponents: parts, icon: Image(systemName: "doc.fill"))   // plain components
 ///   PathBarChrome { customContent }                             // the shell only
 ///
@@ -72,6 +83,12 @@
 ///   GlyphBadge(character: "B", color: .white, ink: .black, inkShadow: nil)
 ///   SymbolBadge(systemName: glyph, color: color, diameter: 22)  // animated, 16pt default
 ///   badge.content = .symbol("checkmark"); badge.fillColor = .systemGreen   // GlyphBadgeView
+///
+/// Private symbols:
+///
+///   PrivateSymbol.image("bluetooth", fallback: "antenna.radiowaves.left.and.right")  // SwiftUI
+///   PrivateSymbol.nsImage("appstore", fallback: "questionmark.app.fill")             // AppKit
+///   PrivateSymbol.isAvailable("ethernet")                       // whether the private one exists
 ///
 /// ─────────────────────────────────────────────────────────────────────────────────────
 /// 1. APPKITSCROLLVIEW
@@ -342,6 +359,9 @@ struct ScrollAnchorPreferenceKey: PreferenceKey {
 @MainActor
 final class AppKitScrollActivation {
     private(set) var isActive: Bool
+    /// The same flag, observable, for the few views that must follow it: `.activeTabHelp(_:)`.
+    /// Separate so that flipping it re-runs only those views, never the scroll view's.
+    let visibility: AppKitScrollVisibility
     /// The coordinator currently applying changes; a replaced scroll view's teardown must
     /// not unhook its successor's handler.
     private weak var owner: AnyObject?
@@ -349,11 +369,13 @@ final class AppKitScrollActivation {
 
     init(isActive: Bool = true) {
         self.isActive = isActive
+        visibility = AppKitScrollVisibility(isActive: isActive)
     }
 
     func setActive(_ active: Bool) {
         guard active != isActive else { return }
         isActive = active
+        visibility.isActive = active
         onChange?()
     }
 
@@ -366,6 +388,47 @@ final class AppKitScrollActivation {
         guard self.owner === owner else { return }
         self.owner = nil
         onChange = nil
+    }
+}
+
+/// `AppKitScrollActivation.isActive`, observable. See `.activeTabHelp(_:)`.
+@MainActor
+@Observable
+final class AppKitScrollVisibility {
+    fileprivate(set) var isActive: Bool
+    fileprivate init(isActive: Bool) { self.isActive = isActive }
+}
+
+private struct AppKitScrollActivationKey: EnvironmentKey {
+    static let defaultValue: AppKitScrollActivation? = nil
+}
+
+extension EnvironmentValues {
+    /// The activation of the tab plane this view sits in, set by `.appKitScrollActivation(_:isActive:)`;
+    /// nil outside one. A constant reference, so setting it never dirties the hosted tree.
+    var appKitScrollActivation: AppKitScrollActivation? {
+        get { self[AppKitScrollActivationKey.self] }
+        set { self[AppKitScrollActivationKey.self] = newValue }
+    }
+}
+
+/// `.help` that exists only while the enclosing tab plane is active. A hidden tab plane (zero
+/// opacity, hit-testing gated off) keeps its hosting view, and SwiftUI's `.help` registers an
+/// AppKit tooltip rect there that AppKit shows on hover whatever covers it, so a hidden tab's
+/// tooltips appeared over the selected one. Outside a tab plane it is plain `.help`.
+private struct ActiveTabHelp: ViewModifier {
+    let text: String
+    @Environment(\.appKitScrollActivation) private var activation
+
+    func body(content: Content) -> some View {
+        content.help(activation?.visibility.isActive ?? true ? text : "")
+    }
+}
+
+extension View {
+    /// `.help(text)` for content in a tab plane that can be hidden. See `ActiveTabHelp`.
+    func activeTabHelp(_ text: String) -> some View {
+        modifier(ActiveTabHelp(text: text))
     }
 }
 
@@ -393,10 +456,12 @@ private struct AppKitScrollActivationRelay: NSViewRepresentable {
 }
 
 extension View {
-    /// Sets `activation` to `isActive` whenever the latter changes. See `AppKitScrollActivation`.
+    /// Sets `activation` to `isActive` whenever the latter changes, and hands it to the content's
+    /// environment (`\.appKitScrollActivation`, for `.activeTabHelp(_:)`). See `AppKitScrollActivation`.
     func appKitScrollActivation(_ activation: AppKitScrollActivation, isActive: Bool) -> some View {
-        background(AppKitScrollActivationRelay(activation: activation, isActive: isActive)
-            .frame(width: 0, height: 0))
+        environment(\.appKitScrollActivation, activation)
+            .background(AppKitScrollActivationRelay(activation: activation, isActive: isActive)
+                .frame(width: 0, height: 0))
     }
 }
 
@@ -449,6 +514,10 @@ struct AppKitScrollView<Content: View, Modifier: ViewModifier>: View {
     var alwaysOverflows: Bool
     /// See `AppKitScrollStyle`.
     var style: AppKitScrollStyle
+    /// Room kept clear below the vertical scroller, for an overlay along the bottom edge (a status bar). Unlike `style`,
+    /// it is applied on every update, so it follows the overlay as it shows, hides, or changes height. The content
+    /// supplies its own matching bottom headroom.
+    var scrollerBottomInset: CGFloat
 
     init(
         modifier: Modifier,
@@ -459,8 +528,10 @@ struct AppKitScrollView<Content: View, Modifier: ViewModifier>: View {
         contentResetKey: AnyHashable? = nil,
         alwaysOverflows: Bool = false,
         style: AppKitScrollStyle = .standard,
+        scrollerBottomInset: CGFloat = 0,
         @ViewBuilder content: () -> Content
     ) {
+        self.scrollerBottomInset = scrollerBottomInset
         self.activation = activation
         self.style = style
         self.alwaysOverflows = alwaysOverflows
@@ -484,6 +555,7 @@ struct AppKitScrollView<Content: View, Modifier: ViewModifier>: View {
                 contentResetKey: contentResetKey,
                 alwaysOverflows: alwaysOverflows,
                 style: style,
+                scrollerBottomInset: scrollerBottomInset,
                 revision: AppKitScrollRevision.next(),
                 content: content
             )
@@ -806,6 +878,13 @@ private final class HitTestGatedScrollView: NSScrollView {
         guard isHitTestActive else { return nil }
         return super.hitTest(point)
     }
+
+    /// A scroll view nested in the content (a sideways table, a text box scrolled to its end) hands this one the
+    /// vertical gestures it has no use for. This is AppKit's own route for nested scroll views, and it is off by
+    /// default: without it the inner one keeps every gesture over it and the page stands still.
+    override func wantsForwardedScrollEvents(for axis: NSEvent.GestureAxis) -> Bool {
+        axis == .vertical
+    }
 }
 
 // MARK: - AppKitScrollNSView
@@ -824,6 +903,8 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
     let alwaysOverflows: Bool
     /// Applied once, in makeNSView. See `AppKitScrollStyle`.
     let style: AppKitScrollStyle
+    /// See `AppKitScrollView.scrollerBottomInset`.
+    let scrollerBottomInset: CGFloat
     /// See `AppKitScrollRevision`.
     let revision: Int
     let content: Content
@@ -1335,6 +1416,9 @@ private struct AppKitScrollNSView<Content: View, Modifier: ViewModifier>: NSView
 
     func updateNSView(_ scrollView: HitTestGatedScrollView, context: Context) {
         let coordinator = context.coordinator
+        if scrollView.scrollerInsets.bottom != scrollerBottomInset {
+            scrollView.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: scrollerBottomInset, right: 0)
+        }
         /// Keep the live-scroll callback and the wired proxy current. Both are
         /// cheap assignments and are deliberately kept outside the isContinuous
         /// guard below so neither can go stale mid-animation.
@@ -1968,7 +2052,30 @@ final class FieldEdgeLayers {
 ///   • `PathBarChrome { … }` — the shell only. Just the edge, at a fixed height, so a caller can
 ///     animate its own content without the outline taking part.
 ///
+/// `fill` is a `PathBarFill`: `.standard` by default, `.contrasting` wherever the bar sits on a
+/// surface already painted in the standard fill (a card, a settings-style table's row), so the
+/// two don't merge, and `.custom(_:)` for anything else.
+///
 /// `.toolTip(_:)` is public because the bar needs it and so may its callers; see `ToolTipView`.
+
+/// The plate a path bar is drawn on.
+enum PathBarFill {
+    /// The control background: right on a window's or a sheet's own background.
+    case standard
+    /// The window background: for a bar on a surface painted in the control background, such as
+    /// a card or a row of a settings-style table, which would otherwise swallow the plate.
+    case contrasting
+    /// Any other color.
+    case custom(Color)
+
+    var color: Color {
+        switch self {
+        case .standard: Color(NSColor.controlBackgroundColor)
+        case .contrasting: Color(NSColor.windowBackgroundColor)
+        case .custom(let color): color
+        }
+    }
+}
 
 /// The visual shell of a path bar — the `.standard` field edge — at a fixed height,
 /// accepting arbitrary content via a `@ViewBuilder` slot.
@@ -2008,20 +2115,20 @@ struct PathBarView: View {
 
     private let form: Form
     private let icon: Image?
-    private let fill: Color
+    private let fill: PathBarFill
 
     /// A location. A nil `url` draws the empty state with `placeholder`. `isUnavailable` (the
     /// item can't currently be reached) draws its name in red. `icon` defaults to a folder.
-    /// `fill` is the bar's plate; set it to tell the bar apart from a surface of the same color.
+    /// `fill` is the bar's plate; `.contrasting` tells the bar apart from a card or table row.
     init(url: URL?, isUnavailable: Bool = false, placeholder: String = "No folder selected",
-         icon: Image? = nil, fill: Color = Color(NSColor.controlBackgroundColor)) {
+         icon: Image? = nil, fill: PathBarFill = .standard) {
         form = .location(url, isUnavailable: isUnavailable, placeholder: placeholder)
         self.icon = icon
         self.fill = fill
     }
 
     /// Path components as given, joined with " › ".
-    init(pathComponents: [String], icon: Image, fill: Color = Color(NSColor.controlBackgroundColor)) {
+    init(pathComponents: [String], icon: Image, fill: PathBarFill = .standard) {
         form = .components(pathComponents)
         self.icon = icon
         self.fill = fill
@@ -2040,7 +2147,7 @@ struct PathBarView: View {
                 Spacer()
             }
             .padding(6)
-            .fieldEdgeChrome(fill: fill)
+            .fieldEdgeChrome(fill: fill.color)
         case .location(let url, let isUnavailable, let placeholder):
             location(url, isUnavailable: isUnavailable, placeholder: placeholder)
         }
@@ -2100,7 +2207,7 @@ struct PathBarView: View {
             Spacer()
         }
         .padding(6)
-        .fieldEdgeChrome(fill: fill)
+        .fieldEdgeChrome(fill: fill.color)
         /// The full path and the double-click hint on hover, since the breadcrumb is
         /// truncated. `.toolTip` rather than `.help` — see `ToolTipView`.
         /// `url.path`, not the components rejoined: those had the leading "/" filtered out.
@@ -2471,7 +2578,13 @@ final class GlyphBadgeView: NSView {
         case none
     }
 
+    /// The fill's outline. A triangle's box is `triangleScale` times the diameter, with its base a
+    /// little wider; its rounded corners leave it drawn about 17 pt tall in an 18 pt badge. Its glyph
+    /// sits low, where the body is widest.
+    enum Shape: Equatable { case circle, triangle }
+
     var content: Content = .none { didSet { if content != oldValue { applyContent() } } }
+    var shape: Shape = .circle { didSet { if shape != oldValue { invalidateIntrinsicContentSize(); needsLayout = true } } }
     /// The fill; nil draws no circle (a bare glyph).
     var fillColor: NSColor? = .systemGreen { didSet { applyColors() } }
     var ink: NSColor = .white { didSet { applyColors() } }
@@ -2490,7 +2603,7 @@ final class GlyphBadgeView: NSView {
     /// own; pass SwiftUI's measure of the same text to sit where a SwiftUI `Text` would.
     var characterLineHeight: CGFloat? { didSet { needsLayout = true } }
 
-    private let circle = CAShapeLayer()
+    private let circle = GlyphBadgeFillLayer()
     private let sheenLayer = CAGradientLayer()
     private let sheenMask = CAShapeLayer()
     /// Carries the glyph's view shadow, so the circle's layer shadow is not doubled.
@@ -2499,7 +2612,13 @@ final class GlyphBadgeView: NSView {
     private let characterField = NSTextField(labelWithString: "")
 
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: diameter, height: diameter) }
+    override var intrinsicContentSize: NSSize { NSSize(width: shapeWidth, height: diameter) }
+
+    /// The triangle's base is this much wider than its height, as in SF Symbols' triangle.fill.
+    static let triangleAspect: CGFloat = 1.12
+    static let triangleScale: CGFloat = 1.095
+    private var shapeHeight: CGFloat { shape == .triangle ? diameter * Self.triangleScale : diameter }
+    private var shapeWidth: CGFloat { shape == .triangle ? shapeHeight * Self.triangleAspect : diameter }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -2531,21 +2650,35 @@ final class GlyphBadgeView: NSView {
 
     override func layout() {
         super.layout()
-        let disc = CGRect(x: (bounds.width - diameter) / 2, y: (bounds.height - diameter) / 2,
-                          width: diameter, height: diameter)
-        /// A continuous capsule rather than an ellipse: on a square it is a hair squarer than
-        /// a true circle, and it is the disc the AppKit cards drew before this view replaced them.
-        let path = Capsule(style: .continuous).path(in: disc).cgPath
+        let disc = CGRect(x: (bounds.width - shapeWidth) / 2, y: (bounds.height - shapeHeight) / 2,
+                          width: shapeWidth, height: shapeHeight)
+        /// A true ellipse, as SwiftUI's `Circle` draws, so it matches the SwiftUI `GlyphBadge`. A continuous
+        /// capsule is a hair squarer at the diagonals, which read as an uneven edge on dark bands.
+        let path = shape == .triangle
+            ? Self.roundedTriangle(in: disc, cornerRadius: shapeHeight * 0.14)
+            : { let ellipse = CGMutablePath(); ellipse.addEllipse(in: disc); return ellipse }()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        circle.frame = bounds
-        circle.path = path
-        circle.shadowPath = path
+        /// Sublayers added by hand keep a contents scale of 1 and draw blurred, rough edges on a
+        /// Retina screen; they take the window's.
+        let backingScale = unsafe window?.backingScaleFactor ?? 2
+        for layer in [circle, sheenLayer, sheenMask] where layer.contentsScale != backingScale {
+            layer.contentsScale = backingScale
+        }
+        /// The fill draws into its own bounds, so it gets a margin for a shape that reaches past the view's.
+        let margin: CGFloat = 4
+        /// `addPath(_:transform:)` takes the transform by value, unlike `copy(using:)`'s unsafe pointer.
+        let fillPath = CGMutablePath()
+        fillPath.addPath(path, transform: CGAffineTransform(translationX: margin, y: margin))
+        circle.frame = bounds.insetBy(dx: -margin, dy: -margin)
+        circle.path = fillPath
+        circle.shadowPath = fillPath
         sheenLayer.frame = bounds
         sheenMask.frame = bounds
         sheenMask.path = path
         CATransaction.commit()
-        glyphHost.frame = bounds
+        /// On a triangle the glyph drops toward the base (y is down: the view is flipped).
+        glyphHost.frame = shape == .triangle ? bounds.offsetBy(dx: 0, dy: (shapeHeight * 0.12).rounded()) : bounds
         symbolView.frame = glyphHost.bounds
         /// The label rule (see the type's notes), rounded in window pixels as SwiftUI rounds.
         let size = characterField.intrinsicContentSize
@@ -2566,6 +2699,25 @@ final class GlyphBadgeView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyColors()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
+
+    /// A triangle, apex up in this flipped view, with its three corners rounded.
+    private static func roundedTriangle(in rect: CGRect, cornerRadius r: CGFloat) -> CGPath {
+        let apex = CGPoint(x: rect.midX, y: rect.minY)
+        let right = CGPoint(x: rect.maxX, y: rect.maxY)
+        let left = CGPoint(x: rect.minX, y: rect.maxY)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.addArc(tangent1End: right, tangent2End: apex, radius: r)
+        path.addArc(tangent1End: apex, tangent2End: left, radius: r)
+        path.addArc(tangent1End: left, tangent2End: right, radius: r)
+        path.closeSubpath()
+        return path
     }
 
     private func applyContent() {
@@ -2691,14 +2843,44 @@ class GlyphSymbolView: NSView {
         let rect = NSRect(origin: origin, size: symbol.image.size)
         /// Replace the black with the tint, keeping its coverage, in an image of its own: a .sourceIn fill
         /// on the view's backing, at a rect off the pixel grid, could leave a dark seam in the glyph.
-        let image = symbol.image, tint = tint
-        let tinted = NSImage(size: image.size, flipped: false) { r in
+        Self.tinted(symbol.image, tint).draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                                              respectFlipped: true, hints: nil)
+    }
+
+    /// Nonisolated so the drawing handler is too: NSImage may run it on whatever thread draws the
+    /// image, and a handler inheriting the view's main-actor isolation would trap off the main thread.
+    private nonisolated static func tinted(_ image: NSImage, _ tint: NSColor) -> NSImage {
+        NSImage(size: image.size, flipped: false) { r in
             image.draw(in: r)
             tint.set()
             r.fill(using: .sourceIn)
             return true
         }
-        tinted.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+}
+
+/// `GlyphBadgeView`'s fill: a path filled by Core Graphics. A `CAShapeLayer` is filled by the
+/// compositor with coarser antialiasing, which left the circle's edge visibly rough.
+///
+/// `nonisolated`, as `CALayer` itself is, so its overrides match in a project whose default
+/// isolation is the main actor — where they would otherwise fail to compile.
+nonisolated final class GlyphBadgeFillLayer: CALayer {
+    var path: CGPath? { didSet { setNeedsDisplay() } }
+    var fillColor: CGColor? { didSet { setNeedsDisplay() } }
+
+    override init() {
+        super.init()
+        needsDisplayOnBoundsChange = true
+    }
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
+
+    override func draw(in ctx: CGContext) {
+        guard let path, let fillColor else { return }
+        ctx.setShouldAntialias(true)
+        ctx.addPath(path)
+        ctx.setFillColor(fillColor)
+        ctx.fillPath()
     }
 }
 
@@ -2706,4 +2888,296 @@ class GlyphSymbolView: NSView {
 /// offset points down.
 final class GlyphBadgeFlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+// MARK: - ━━━━━━━━━━ 6. AboutPanel ━━━━━━━━━━
+
+/// The standard About panel, with its credits built from the bundled `Credits.html` without
+/// WebKit.
+///
+/// Left to find `Credits.html` itself, AppKit reads it with its HTML import, which runs
+/// WebKit synchronously on the main thread: when WebKit starts cold, the app hangs for
+/// seconds before the panel appears. Built here instead, the panel opens at once.
+///
+/// The credits file is simple by design — paragraphs, line breaks, links, bold, and
+/// character references, in the system font at the size its CSS sets — and is set in that style: the
+/// `font-size` and `line-height` of its `body` rule (10 pt and 1.1 when absent), a gap of
+/// one font size between paragraphs, whitespace collapsed as HTML collapses it, links
+/// clickable, and the text color following light and dark. A blank line is kept above the
+/// first paragraph and below the last, as AppKit's own reading gave the panel. Anything the
+/// file holds beyond that (other tags, `<style>`, comments) is passed over, never shown.
+///
+/// With no `Credits.html` in the bundle, the panel is shown as AppKit would show it.
+@MainActor
+enum AboutPanel {
+
+    /// Opens the panel, as `orderFrontStandardAboutPanel(_:)` would.
+    static func show() {
+        NSApp.orderFrontStandardAboutPanel(options: credits.map { [.credits: $0] } ?? [:])
+    }
+
+    /// Built once, on first use: the file does not change while the app runs.
+    private static let credits: NSAttributedString? = {
+        guard let url = Bundle.main.url(forResource: "Credits", withExtension: "html"),
+              let html = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return credits(fromHTML: html)
+    }()
+
+    /// The credits for `html`. Exposed for checking a credits file outside the panel.
+    static func credits(fromHTML html: String) -> NSAttributedString {
+        let fontSize = cssNumber("font-size", in: html) ?? 10
+        let style = NSMutableParagraphStyle()
+        style.lineHeightMultiple = cssNumber("line-height", in: html) ?? 1.1
+        style.paragraphSpacing = fontSize
+        let base: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: style
+        ]
+
+        var paragraphs: [NSMutableAttributedString] = []
+        var current = NSMutableAttributedString()
+        var link: URL?
+        var boldDepth = 0
+        var atLineStart = true
+
+        func trimTrailingSpaces() {
+            while current.string.hasSuffix(" ") {
+                current.deleteCharacters(in: NSRange(location: current.length - 1, length: 1))
+            }
+        }
+        func endParagraph() {
+            trimTrailingSpaces()
+            // An empty paragraph takes no room, as in a browser.
+            if current.length > 0 { paragraphs.append(current) }
+            current = NSMutableAttributedString()
+            atLineStart = true
+        }
+
+        for token in tokens(inBodyOf: html) {
+            switch token {
+            case .open("p"), .close("p"):
+                endParagraph()
+            case .open("br"):
+                trimTrailingSpaces()
+                current.append(NSAttributedString(string: "\u{2028}", attributes: base))
+                atLineStart = true
+            case .link(let href):
+                link = href.flatMap { URL(string: $0) }
+            case .close("a"):
+                link = nil
+            case .open("b"), .open("strong"):
+                boldDepth += 1
+            case .close("b"), .close("strong"):
+                boldDepth = max(boldDepth - 1, 0)
+            case .text(let text):
+                var collapsed = String()
+                for character in text {
+                    if character.isWhitespace && character != "\u{00A0}" {
+                        if !atLineStart, collapsed.last != " ",
+                           !(collapsed.isEmpty && current.string.hasSuffix(" ")) {
+                            collapsed.append(" ")
+                        }
+                    } else {
+                        collapsed.append(character)
+                        atLineStart = false
+                    }
+                }
+                guard !collapsed.isEmpty else { continue }
+                var attributes = base
+                if let link { attributes[.link] = link }
+                if boldDepth > 0 { attributes[.font] = NSFont.boldSystemFont(ofSize: fontSize) }
+                current.append(NSAttributedString(string: collapsed, attributes: attributes))
+            default:
+                break
+            }
+        }
+        endParagraph()
+
+        // The leading newline is the blank line above. Each paragraph ends in one, and the
+        // empty line a text view shows after a final newline is the blank line beneath.
+        let result = NSMutableAttributedString(string: "\n", attributes: base)
+        for paragraph in paragraphs {
+            result.append(paragraph)
+            result.append(NSAttributedString(string: "\n", attributes: base))
+        }
+        return result
+    }
+
+    // MARK: Reading the HTML
+
+    private enum Token: Equatable {
+        case open(String)
+        case close(String)
+        /// `<a>`, with its `href`.
+        case link(String?)
+        case text(String)
+    }
+
+    /// The tags and text between `<body>` and `</body>` (or the whole file, without them).
+    /// Comments, doctypes, and the contents of `<style>` and `<script>` are dropped.
+    private static func tokens(inBodyOf html: String) -> [Token] {
+        var tokens: [Token] = []
+        var rest = Substring(html)
+        if let body = rest.range(of: "<body", options: .caseInsensitive),
+           let open = rest[body.upperBound...].firstIndex(of: ">") {
+            rest = rest[rest.index(after: open)...]
+            if let end = rest.range(of: "</body", options: .caseInsensitive) { rest = rest[..<end.lowerBound] }
+        }
+        while !rest.isEmpty {
+            guard let lessThan = rest.firstIndex(of: "<") else {
+                tokens.append(.text(decodingReferences(String(rest))))
+                break
+            }
+            if lessThan > rest.startIndex {
+                tokens.append(.text(decodingReferences(String(rest[..<lessThan]))))
+            }
+            rest = rest[lessThan...]
+            if rest.hasPrefix("<!--") {
+                rest = rest.range(of: "-->").map { rest[$0.upperBound...] } ?? ""
+                continue
+            }
+            guard let greaterThan = rest.firstIndex(of: ">") else {
+                tokens.append(.text(decodingReferences(String(rest))))
+                break
+            }
+            let inside = rest[rest.index(after: rest.startIndex)..<greaterThan]
+            rest = rest[rest.index(after: greaterThan)...]
+            let isClose = inside.hasPrefix("/")
+            let name = (isClose ? inside.dropFirst() : inside)
+                .prefix { $0.isLetter || $0.isNumber }.lowercased()
+            guard !name.isEmpty else { continue }   // "<!DOCTYPE", "<?…?>"
+            if !isClose, name == "style" || name == "script" {
+                rest = rest.range(of: "</\(name)", options: .caseInsensitive).map { rest[$0.lowerBound...] } ?? ""
+                continue
+            }
+            if isClose {
+                tokens.append(.close(name))
+            } else if name == "a" {
+                tokens.append(.link(attribute("href", in: inside).map(decodingReferences)))
+            } else {
+                tokens.append(.open(name))
+            }
+        }
+        return tokens
+    }
+
+    /// The value of `name` in a tag's inside, quoted or not.
+    private static func attribute(_ name: String, in tag: Substring) -> String? {
+        guard let match = tag.range(of: #"\b"# + name + #"\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#,
+                                    options: [.regularExpression, .caseInsensitive]) else { return nil }
+        var value = tag[match].drop { $0 != "=" }.dropFirst().trimmingCharacters(in: .whitespaces)
+        if let first = value.first, first == "\"" || first == "'" { value = String(value.dropFirst().dropLast()) }
+        return value
+    }
+
+    /// The number in the CSS declaration `property: <number>` (a "px" or "pt" unit is
+    /// read as points), if the file's style has one.
+    private static func cssNumber(_ property: String, in html: String) -> CGFloat? {
+        guard let match = html.range(of: #"(?<![-\w])"# + property + #"\s*:\s*[0-9.]+"#,
+                                     options: .regularExpression) else { return nil }
+        return Double(html[match].drop { $0 != ":" }.dropFirst()
+            .trimmingCharacters(in: .whitespaces)).map { CGFloat($0) }
+    }
+
+    private static let namedReferences: [String: String] = [
+        "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": "\u{00A0}",
+        "copy": "©", "reg": "®", "trade": "™", "hellip": "…", "mdash": "—", "ndash": "–",
+        "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "bull": "•", "middot": "·"
+    ]
+
+    /// `text` with `&name;`, `&#123;`, and `&#x1F600;` replaced; anything else left as is.
+    private static func decodingReferences(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var out = String()
+        var rest = Substring(text)
+        while let ampersand = rest.firstIndex(of: "&") {
+            out += rest[..<ampersand]
+            let after = rest[rest.index(after: ampersand)...]
+            guard let semicolon = after.prefix(12).firstIndex(of: ";") else {
+                out.append("&"); rest = after; continue
+            }
+            let body = after[..<semicolon]
+            let replacement: String?
+            if body.hasPrefix("#x") || body.hasPrefix("#X") {
+                replacement = UInt32(body.dropFirst(2), radix: 16).flatMap(Unicode.Scalar.init).map(String.init)
+            } else if body.hasPrefix("#") {
+                replacement = UInt32(body.dropFirst()).flatMap(Unicode.Scalar.init).map(String.init)
+            } else {
+                replacement = namedReferences[String(body)]
+            }
+            if let replacement {
+                out += replacement
+                rest = after[after.index(after: semicolon)...]
+            } else {
+                out.append("&"); rest = after
+            }
+        }
+        return out + rest
+    }
+}
+
+
+// MARK: - ━━━━━━━━━━ 7. PrivateSymbol ━━━━━━━━━━
+///
+/// Glyphs from Apple's private symbol set, the CoreGlyphsPrivate bundle inside the private
+/// SFSymbols framework, for the few things the public set has no glyph for (`bluetooth`,
+/// `ethernet`, `appstore`). The bundle is private, so it may move or lose a glyph in any macOS
+/// update: every lookup names a public SF Symbol to use instead, and never comes back empty
+/// because of it.
+///
+/// Images are template images, so they take the foreground style (SwiftUI) or the content tint
+/// (AppKit) like a public symbol. One difference: the SwiftUI image is drawn from an NSImage,
+/// so it doesn't size itself from `.font`; make it `.resizable()` and give it a frame, or pass
+/// `pointSize`.
+
+enum PrivateSymbol {
+    /// The bundle, resolved once. Nil on a system where it has moved.
+    static let bundle: Bundle? = Bundle(
+        path: "/System/Library/PrivateFrameworks/SFSymbols.framework/Versions/A/Resources/CoreGlyphsPrivate.bundle")
+
+    /// Whether the private glyph `name` exists on this system.
+    static func isAvailable(_ name: String) -> Bool { privateImage(name) != nil }
+
+    /// The private glyph `name`, or the public SF Symbol `fallback` if it doesn't exist here,
+    /// configured with `configuration` when one is given.
+    static func nsImage(_ name: String, fallback: String, accessibilityDescription: String? = nil,
+                        configuration: NSImage.SymbolConfiguration? = nil) -> NSImage? {
+        guard var image = privateImage(name)
+                ?? NSImage(systemSymbolName: fallback, accessibilityDescription: accessibilityDescription) else { return nil }
+        if let configuration, let configured = image.withSymbolConfiguration(configuration) { image = configured }
+        image.isTemplate = true
+        if let accessibilityDescription { image.accessibilityDescription = accessibilityDescription }
+        return image
+    }
+
+    /// The private glyph `name` as a SwiftUI image, or `Image(systemName: fallback)` if it doesn't
+    /// exist here. `pointSize` and `weight` configure the private glyph, which `.font` doesn't reach.
+    static func image(_ name: String, fallback: String, pointSize: CGFloat? = nil,
+                      weight: NSFont.Weight = .regular) -> Image {
+        guard var image = privateImage(name) else { return Image(systemName: fallback) }
+        if let pointSize, let configured = image.withSymbolConfiguration(.init(pointSize: pointSize, weight: weight)) {
+            image = configured
+        }
+        image.isTemplate = true
+        return Image(nsImage: image).renderingMode(.template)
+    }
+
+    /// Looked up once per name: a miss is remembered too, so a missing glyph costs one lookup.
+    @MainActor private static var cache: [String: NSImage?] = [:]
+
+    private static func privateImage(_ name: String) -> NSImage? {
+        let lookup = { () -> NSImage? in
+            guard let bundle else { return nil }
+            return NSImage(symbolName: name, bundle: bundle, variableValue: 0)
+        }
+        // Off the main actor, look it up each time rather than share the cache across threads.
+        guard Thread.isMainThread else { return lookup() }
+        return MainActor.assumeIsolated {
+            if let cached = cache[name] { return cached?.copy() as? NSImage }
+            let found = lookup()
+            cache[name] = .some(found)
+            return found?.copy() as? NSImage
+        }
+    }
 }

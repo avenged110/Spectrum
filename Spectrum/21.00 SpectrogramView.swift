@@ -35,9 +35,8 @@ import SwiftUI
 ///   fill the graph rect exactly so it sits inside the border. Fades out as
 ///   soon as the bitmap layer becomes visible, preserving the existing
 ///   empty → filling state flow without any additional ViewModel state.
-/// - **Layer 6** — analysis overlay (spinner + label). Shown during Matroska
-///   decoder stalls (`.decoding`). Positioned
-///   and sized to fill the graph rect exactly, so it is bounded by the graph
+/// - **Layer 6** — analysis overlay (spinner + label). Shown during decoder
+///   stalls (`.decoding`). Positioned and sized to fill the graph rect exactly, so it is bounded by the graph
 ///   border and never bleeds into the ruler area or the metadata bar. The
 ///   border stroke is drawn outward from `spectrogramRect` (inset by
 ///   −0.5 pt on each side) so the full 1 pt stroke lands outside all content

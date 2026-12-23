@@ -6,7 +6,7 @@ FFmpeg source tree), and make FFmpeg's corresponding source available (the exact
 plus build-ffmpeg.sh). FFmpeg's LICENSE.md also requires crediting the Independent JPEG Group in the
 documentation when shipping executables, because libavcodec's jfdctfst.c, jfdctint_template.c and
 jrevdct.c derive from libjpeg — those objects are present in the static library.
-Verified against Spectrum's bundled FFmpeg 9.0.2 LICENSE.md on 2026-10-07.
+Verified against Spectrum's bundled FFmpeg 9.1 LICENSE.md on 2026-12-23.
 Used by: Spectrum
 ----------------------------------------------------------------------
 

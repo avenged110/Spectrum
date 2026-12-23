@@ -2,9 +2,9 @@
 // Copyright © 2026 avenged110.
 // SPDX-License-Identifier: GPL-3.0-only
 // Defines the available DFT window functions (Hann, Hamming, Blackman-Harris, Bartlett,
-// Rectangular) and generates their coefficient buffers. Formulas are calibrated to match Spek's
-// reference output exactly, using vDSP_hann_window with vDSP_HANN_DENORM and matching coefficient
-// constants from Spek's spek-pipeline.cc.
+// Rectangular) and generates their coefficient buffers. Calibrated to match Spek's reference output:
+// Hann through vDSP (periodic form, see makeHannWindow), the others with the formulas and
+// coefficients of Spek's spek-pipeline.cc.
 
 import Accelerate
 import Foundation
@@ -13,9 +13,8 @@ import Foundation
 ///
 /// ## Calibration
 /// All windows are implemented to produce the same per-bin dB readings as
-/// Spek for a given input signal. The window energy (sum of coefficients)
-/// feeds directly into the normalization chain, so the generating formulas
-/// must match Spek's exactly.
+/// Spek for a given input signal: the window energy (sum of coefficients)
+/// feeds directly into the normalization chain.
 ///
 /// Spek's reference formulas (spek-pipeline.cc `get_window`):
 /// - Hann:            `0.5 · (1 − cos(2πi / (N−1)))`
@@ -55,11 +54,11 @@ enum WindowFunction: String, CaseIterable, Identifiable, Sendable {
 
     // MARK: - Private generators
 
-    /// Hann window matching Spek's formula exactly:
-    ///   `w[i] = 0.5 · (1 − cos(2πi / (N−1)))`
+    /// Hann window, `w[i] = 0.5 · (1 − cos(2πi / N))` — vDSP's periodic form.
+    /// Spek divides by N−1 (the symmetric form); at N = 2048 no coefficient
+    /// differs by more than 0.0012, and the level by about 0.004 dB.
     ///
-    /// `vDSP_hann_window` with `vDSP_HANN_DENORM` produces this verbatim; the
-    /// `.hanningDenormalized` sequence is that call behind the Swift overlay.
+    /// `.hanningDenormalized` is `vDSP_hann_window` with `vDSP_HANN_DENORM`.
     /// `vDSP_HANN_NORM` scales each coefficient by √(8/3) ≈ 1.633, boosting
     /// energy by 10·log₁₀(8/3) ≈ +4.26 dB relative to Spek's reference.
     private func makeHannWindow(size: Int) -> [Float] {

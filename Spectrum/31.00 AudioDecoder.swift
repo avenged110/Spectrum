@@ -23,6 +23,7 @@
 
 import Foundation
 import os
+import Synchronization
 
 enum AudioDecoder: Loggable {
     nonisolated static let logTag = "[AudioDecoder]"
@@ -87,14 +88,25 @@ enum AudioDecoder: Loggable {
 
     /// Verify that `url` can be opened and that at least one audio stream is
     /// decodable, throwing a typed error otherwise. Called by the ViewModel
-    /// before any UI state is mutated. A header read only — milliseconds even
-    /// for multi-gigabyte files.
+    /// before any UI state is mutated. Normally a header read only —
+    /// milliseconds even for multi-gigabyte files.
     static func checkCompatibility(url: URL) async throws {
         try await Task.detached(priority: .userInitiated) {
             let (status, info) = FFmpegShim.probe(url, streamIndex: 0)
             log("\(url.lastPathComponent): probe status=\(status.rawValue) codec=\(codecName(of: info)) "
                 + "streams=\(info.decodableStreamCount)/\(info.totalAudioStreamCount)")
             try throwIfFailed(status, info: info, url: url)
+            // Garbage with a known extension still "opens", as a stream without a
+            // rate or channels. So does a sound file whose audio starts late, so
+            // let the decoder decide.
+            if info.sampleRate <= 0 || info.channelCount <= 0 {
+                var opened = info, openStatus = status
+                guard let decoder = FFmpegDecoder(url: url, streamIndex: 0,
+                                                  info: &opened, status: &openStatus) else {
+                    throw DecoderError.cannotOpenFile(url)
+                }
+                decoder.close()
+            }
         }.value
     }
 
@@ -239,6 +251,33 @@ enum AudioDecoder: Loggable {
     /// channel, all of the same length.
     typealias Chunk = [[Float]]
 
+    /// The decoded chunks of one run. An async stream buffers without limit, so
+    /// this reports every chunk taken from it to the `DecodeBacklog` that holds
+    /// the decoder back. Dropping it ends the decode.
+    struct ChunkStream: AsyncSequence {
+        fileprivate let buffered: AsyncThrowingStream<Chunk, any Error>
+        fileprivate let backlog:  DecodeBacklog
+
+        func makeAsyncIterator() -> Iterator {
+            Iterator(base: buffered.makeAsyncIterator(), backlog: backlog)
+        }
+
+        struct Iterator: AsyncIteratorProtocol {
+            fileprivate var base: AsyncThrowingStream<Chunk, any Error>.Iterator
+            fileprivate let backlog: DecodeBacklog
+
+            mutating func next() async throws -> Chunk? {
+                try await next(isolation: nil)
+            }
+
+            mutating func next(isolation actor: isolated (any Actor)?) async throws -> Chunk? {
+                guard let chunk = try await base.next(isolation: actor) else { return nil }
+                backlog.chunkTaken()
+                return chunk
+            }
+        }
+    }
+
     /// Decode the file into Float32 sample chunks of each channel in `channels`
     /// (indices into the stream's channels, clamped to its count; empty means
     /// channel 0) from the decodable audio stream at `streamIndex`, streamed
@@ -249,31 +288,41 @@ enum AudioDecoder: Loggable {
     /// `throttle` is the CPU budget the run works under (see PipelineThrottle):
     /// it sets the decoder threads' QoS, how many segment workers may run at
     /// once, and can pause the decode between chunks.
+    ///
+    /// The decoder stays only a bounded distance ahead of the consumer (see
+    /// `DecodeBacklog`).
     static func streamingDecode(
         url: URL,
         channels: [Int] = [0],
         streamIndex: Int = 0,
         throttle: PipelineThrottle = .unlimited
-    ) -> AsyncThrowingStream<Chunk, any Error> {
+    ) -> ChunkStream {
         let channels = channels.isEmpty ? [0] : channels
-        return AsyncThrowingStream { continuation in
+        let backlog  = DecodeBacklog()
+        let buffered = AsyncThrowingStream<Chunk, any Error> { continuation in
             // Cooperative cancellation shared by every decoder thread: set when
             // the consumer stops iterating (the pipeline exits early once all
             // columns are computed, or the analysis is canceled).
             let canceled = OSAllocatedUnfairLock(initialState: false)
-            continuation.onTermination = { _ in canceled.withLock { $0 = true } }
+            continuation.onTermination = { _ in
+                canceled.withLock { $0 = true }
+                backlog.close()
+            }
 
             Task.detached(priority: throttle.taskPriority) {
                 await runDecode(url: url, streamIndex: streamIndex, channels: channels,
-                                throttle: throttle, continuation: continuation, canceled: canceled)
+                                throttle: throttle, backlog: backlog,
+                                continuation: continuation, canceled: canceled)
             }
         }
+        return ChunkStream(buffered: buffered, backlog: backlog)
     }
 
     /// Body of `streamingDecode`, kept as a separate function so the stream
     /// closure stays small enough for the type checker.
     private static func runDecode(
         url: URL, streamIndex: Int, channels: [Int], throttle: PipelineThrottle,
+        backlog: DecodeBacklog,
         continuation: AsyncThrowingStream<Chunk, any Error>.Continuation,
         canceled: OSAllocatedUnfairLock<Bool>
     ) async {
@@ -296,8 +345,8 @@ enum AudioDecoder: Loggable {
             + "[\(codec), \(probe.sampleRate) Hz, \(probe.channelCount) ch] via libavcodec \(version) — \(planText).")
 
         if segments == 1 {
-            await decodeSequentially(url: url, streamIndex: streamIndex, channels: channels, skip: 0,
-                                     throttle: throttle, canceled: canceled, into: continuation)
+            decodeSequentially(url: url, streamIndex: streamIndex, channels: channels, skip: 0,
+                               throttle: throttle, backlog: backlog, canceled: canceled, into: continuation)
             return
         }
 
@@ -309,13 +358,13 @@ enum AudioDecoder: Loggable {
         // in memory for the whole sequential re-decode.
         guard let skip = await decodeInSegments(url: url, streamIndex: streamIndex, channels: channels,
                                                 codec: codec, plan: plan, throttle: throttle,
-                                                canceled: canceled, into: continuation) else {
+                                                backlog: backlog, canceled: canceled, into: continuation) else {
             continuation.finish()
             return
         }
-        await decodeSequentially(url: url, streamIndex: streamIndex, channels: channels,
-                                 skip: skip, throttle: throttle,
-                                 canceled: canceled, into: continuation)
+        decodeSequentially(url: url, streamIndex: streamIndex, channels: channels,
+                           skip: skip, throttle: throttle, backlog: backlog,
+                           canceled: canceled, into: continuation)
     }
 
     /// The segmented decode: worker threads fill one stream per segment, and
@@ -327,7 +376,7 @@ enum AudioDecoder: Loggable {
     private static func decodeInSegments(
         url: URL, streamIndex: Int, channels: [Int], codec: String,
         plan: (starts: [Double], workers: Int), throttle: PipelineThrottle,
-        canceled: OSAllocatedUnfairLock<Bool>,
+        backlog: DecodeBacklog, canceled: OSAllocatedUnfairLock<Bool>,
         into continuation: AsyncThrowingStream<Chunk, any Error>.Continuation
     ) async -> Int? {
         let segments = plan.starts.count
@@ -336,9 +385,8 @@ enum AudioDecoder: Loggable {
         // worker threads that take segments from the queue in order. The
         // consumer below drains the streams in order — the segment being
         // decoded right now streams live; the ones the workers have already
-        // finished are handed over in full. Memory peaks near one track per
-        // requested channel, as it does for the sequential path once the
-        // pipeline has buffered the file.
+        // finished are handed over in full. How far ahead they may get is
+        // bounded (see `DecodeBacklog`), and with it the memory in use.
         let clock = ContinuousClock.now
         var streams: [AsyncThrowingStream<Chunk, any Error>] = []
         var sinks:   [AsyncThrowingStream<Chunk, any Error>.Continuation] = []
@@ -358,23 +406,33 @@ enum AudioDecoder: Loggable {
         let statesForWorkers = states
         for w in 0..<plan.workers {
             let thread = Thread {
-                while !workersShouldStop() {
+                while true {
+                    // A background run caps how many workers decode at once; the
+                    // rest wait here and start the moment the cap is lifted. The
+                    // slot comes before the segment: a worker that took a segment
+                    // and then waited would leave the consumer, which reads in
+                    // order, stuck on it while the others decoded far ahead into
+                    // memory (2.1 GB for 25 minutes of 5.1, measured 2026-12-23).
+                    throttle.acquireDecodeSlot()
+                    defer { throttle.releaseDecodeSlot() }
+                    // Checked after the wait, so a run canceled meanwhile does not
+                    // open a decoder (a seek plus a first-frame decode) the
+                    // consumer would never read from.
+                    if workersShouldStop() { break }
                     let k = queue.withLock { next -> Int in defer { next += 1 }; return next }
                     guard k < segments else { break }
-                    // A background run caps how many workers decode at once; the
-                    // rest wait here and start the moment the cap is lifted.
-                    throttle.acquireDecodeSlot()
-                    // A run canceled while this worker waited for its slot: leave
-                    // without opening a decoder (a seek plus a first-frame decode)
-                    // the consumer would never read from.
-                    if workersShouldStop() { throttle.releaseDecodeSlot(); break }
+                    // One and a half segments per active worker is enough to
+                    // keep every one of them busy whichever finishes first.
+                    let active = min(plan.workers, throttle.decodeWorkerCap)
+                    backlog.blockUntilWanted(segment: k, window: active + active / 2 + 1,
+                                             unless: workersShouldStop)
+                    if workersShouldStop() { break }
                     decodeSegment(url: url, streamIndex: streamIndex, channels: channels,
                                   start: plan.starts[k],
                                   end:   k == segments - 1 ? 0 : plan.starts[k + 1],
                                   worker: true, skip: 0, throttle: throttle,
                                   shouldStop: workersShouldStop, state: statesForWorkers[k],
-                                  into: sinksForWorkers[k])
-                    throttle.releaseDecodeSlot()
+                                  backlog: nil, into: sinksForWorkers[k])
                 }
                 // On cancellation, segments no worker will start again are
                 // never finished by `decodeSegment`, and the consumer below
@@ -401,6 +459,7 @@ enum AudioDecoder: Loggable {
         var fallbackReason: String?
         segmentLoop: for k in 0..<segments {
             if canceled.withLock({ $0 }) { break }
+            backlog.advance(toSegment: k)
             var iterator = streams[k].makeAsyncIterator()
             var firstChunk = true
             while true {
@@ -423,6 +482,8 @@ enum AudioDecoder: Loggable {
                     }
                 }
                 verifier.deliver(chunk)
+                await backlog.waitForRoom()
+                backlog.chunkYielded()
                 continuation.yield(chunk)
             }
             if canceled.withLock({ $0 }) { break }
@@ -434,6 +495,7 @@ enum AudioDecoder: Loggable {
         }
         if let reason = fallbackReason, !canceled.withLock({ $0 }) {
             abandoned.withLock { $0 = true }
+            backlog.wakeThreads()
             for sink in sinks { sink.finish() }
             log("segmented decode of \(url.lastPathComponent) abandoned — \(reason). "
                 + "Continuing sequentially from sample \(verifier.delivered) "
@@ -451,28 +513,24 @@ enum AudioDecoder: Loggable {
         return nil
     }
 
-    /// One decoder on one thread from the start of the stream, its chunks
-    /// forwarded to `continuation` as read. `skip` samples per channel are
+    /// One decoder on one thread from the start of the stream, yielding into
+    /// `continuation` and finishing it. Returns at once. `skip` samples per channel are
     /// decoded and dropped first — the fallback's way of resuming exactly where
     /// a segmented decode left off.
     private static func decodeSequentially(
         url: URL, streamIndex: Int, channels: [Int], skip: Int, throttle: PipelineThrottle,
-        canceled: OSAllocatedUnfairLock<Bool>,
+        backlog: DecodeBacklog, canceled: OSAllocatedUnfairLock<Bool>,
         into continuation: AsyncThrowingStream<Chunk, any Error>.Continuation
-    ) async {
-        let (stream, sink) = AsyncThrowingStream.makeStream(of: Chunk.self, bufferingPolicy: .unbounded)
+    ) {
         let thread = Thread {
             decodeSegment(url: url, streamIndex: streamIndex, channels: channels,
                           start: 0, end: 0, worker: false, skip: skip, throttle: throttle,
-                          shouldStop: { canceled.withLock { $0 } }, state: nil, into: sink)
+                          shouldStop: { canceled.withLock { $0 } }, state: nil,
+                          backlog: backlog, into: continuation)
         }
         thread.name = skip > 0 ? "AudioDecoder sequential fallback" : "AudioDecoder sequential"
         thread.qualityOfService = throttle.threadQoS   // re-applied per chunk in decodeSegment
         thread.start()
-        do {
-            for try await chunk in stream { continuation.yield(chunk) }
-            continuation.finish()
-        } catch { continuation.finish(throwing: error) }
     }
 
     /// Decode one time window of the stream into `sink`, synchronously on the
@@ -484,7 +542,8 @@ enum AudioDecoder: Loggable {
     /// the consumer's boundary checks.
     ///
     /// `worker` selects the pool workers' QoS (see `workerQoS`) over the
-    /// sequential thread's.
+    /// sequential thread's. `backlog`, when `sink` is the consumer's own stream,
+    /// holds the decode back while the consumer is behind.
     ///
     /// Runs on plain `Thread`s, never on a `Task`: the loop blocks inside
     /// libavcodec for seconds at a time, and with one decoder per core that
@@ -497,7 +556,7 @@ enum AudioDecoder: Loggable {
         url: URL, streamIndex: Int, channels: [Int],
         start: Double, end: Double, worker: Bool, skip: Int, throttle: PipelineThrottle,
         shouldStop: @Sendable () -> Bool, state: SegmentState?,
-        into sink: AsyncThrowingStream<Chunk, any Error>.Continuation
+        backlog: DecodeBacklog?, into sink: AsyncThrowingStream<Chunk, any Error>.Continuation
     ) {
         var info   = SPKFFmpegStreamInfo()
         var status = SPKFFmpegOK
@@ -524,6 +583,7 @@ enum AudioDecoder: Loggable {
         var appliedQoS = Thread.current.qualityOfService
         while !shouldStop() {
             throttle.blockWhilePaused()
+            backlog?.blockUntilRoom(unless: shouldStop)
             if shouldStop() { break }
             // A promoted run raises its threads' QoS from here; a QoS change is
             // a syscall, so only apply it when it actually differs.
@@ -542,6 +602,7 @@ enum AudioDecoder: Loggable {
             let from = min(toSkip, n)
             toSkip -= from
             guard from < n else { continue }
+            backlog?.chunkYielded()
             sink.yield(channels.indices.map { c in
                 Array(buffer[c * chunkFrameCount + from ..< c * chunkFrameCount + n])
             })
@@ -553,9 +614,87 @@ enum AudioDecoder: Loggable {
 
     /// The QoS for a segment worker under `throttle`: one notch below a
     /// foreground run's `.userInitiated` (see the worker-thread comment in
-    /// `runDecode`), the throttle's own QoS otherwise.
+    /// `decodeInSegments`), the throttle's own QoS otherwise.
     private static func workerQoS(for throttle: PipelineThrottle) -> QualityOfService {
         throttle.isForeground ? .default : throttle.threadQoS
+    }
+
+    // MARK: - Backpressure
+
+    /// Keeps a decode from running arbitrarily far ahead of its consumer.
+    ///
+    /// Async streams buffer whatever is yielded, and decoding is often faster
+    /// than the FFTs: without a limit nearly the whole track piles up in memory
+    /// (1.8 GB for one channel of a 45-minute 192 kHz WAV, twice that with a
+    /// companion; measured 2026-12-23). Two limits apply:
+    /// - at most `chunkLimit` chunks sit in the consumer's stream;
+    /// - segment workers start a segment only within a window of the one being
+    ///   delivered. Segments are taken in order, so the one being delivered
+    ///   always has a worker (or is finished), and waiting cannot deadlock.
+    ///
+    /// Built like `PipelineThrottle`: state in a `Mutex`, an `NSCondition` for
+    /// threads to sleep on, and every change made under the condition's lock.
+    /// The one async waiter (the segmented decode's delivery loop) parks a
+    /// continuation in the state instead.
+    fileprivate final class DecodeBacklog: Sendable {
+        /// 4 M frames: 16 MB per channel, well under 0.1 s of FFT work.
+        private static let chunkLimit = 64
+
+        private struct State {
+            var chunks  = 0
+            var segment = 0
+            var closed  = false
+            var waiter: CheckedContinuation<Void, Never>?
+        }
+        private let state = Mutex(State())
+        private let condition = NSCondition()
+
+        private func update(_ change: (inout State) -> Void) {
+            condition.lock()
+            let waiter = state.withLock { s -> CheckedContinuation<Void, Never>? in
+                change(&s)
+                guard s.closed || s.chunks < Self.chunkLimit else { return nil }
+                defer { s.waiter = nil }
+                return s.waiter
+            }
+            condition.broadcast()
+            condition.unlock()
+            waiter?.resume()
+        }
+
+        func chunkTaken()                { update { $0.chunks -= 1 } }
+        func advance(toSegment k: Int)   { update { $0.segment = k } }
+        /// The consumer is gone: nothing waits from here on.
+        func close()                     { update { $0.closed = true } }
+        /// Makes waiting threads look at their stop condition again.
+        func wakeThreads()               { update { _ in } }
+        /// Call before yielding, so the consumer cannot take the chunk first.
+        func chunkYielded()              { state.withLock { $0.chunks += 1 } }
+
+        func waitForRoom() async {
+            await withCheckedContinuation { continuation in
+                let hasRoom = state.withLock { s in
+                    if s.closed || s.chunks < Self.chunkLimit { return true }
+                    s.waiter = continuation
+                    return false
+                }
+                if hasRoom { continuation.resume() }
+            }
+        }
+
+        func blockUntilRoom(unless shouldStop: () -> Bool) {
+            block(unless: shouldStop) { $0.chunks < Self.chunkLimit }
+        }
+
+        func blockUntilWanted(segment k: Int, window: Int, unless shouldStop: () -> Bool) {
+            block(unless: shouldStop) { k < $0.segment + window }
+        }
+
+        private func block(unless shouldStop: () -> Bool, until ready: (State) -> Bool) {
+            condition.lock()
+            while !shouldStop(), !state.withLock({ $0.closed || ready($0) }) { condition.wait() }
+            condition.unlock()
+        }
     }
 
     // MARK: - Boundary verification
@@ -785,7 +924,7 @@ enum AudioDecoder: Loggable {
             // open" is the honest message. Anything else is an unsupported format.
             let ext = url.pathExtension.lowercased()
             guard FileManager.default.isReadableFile(atPath: url.path(percentEncoded: false)),
-                  !supportedContainerExtensions.contains(ext) else {
+                  !supportedExtensions.contains(ext) else {
                 throw DecoderError.cannotOpenFile(url)
             }
             throw DecoderError.unsupportedContainer(containerDisplayName(ext))
@@ -794,11 +933,11 @@ enum AudioDecoder: Loggable {
     }
 
     /// Extensions of every container the bundled FFmpeg build can demux (see
-    /// ThirdParty/FFmpeg/build-ffmpeg.sh). Used only to word the error for a
-    /// file that names one of these but fails to parse.
-    private static let supportedContainerExtensions: Set<String> = [
+    /// ThirdParty/FFmpeg/build-ffmpeg.sh). Used by the open panel, and to word
+    /// the error for a file that names one of these but fails to parse.
+    static let supportedExtensions: Set<String> = [
         "flac", "mp3", "aac", "wav", "wave", "aif", "aiff", "aifc", "caf",
-        "opus", "ogg", "oga", "ac3", "eac3", "dts", "thd", "mlp", "wv", "dsf", "dff",
+        "opus", "ogg", "oga", "ac3", "eac3", "dts", "dtshd", "thd", "truehd", "mlp", "wv", "dsf", "dff",
         "m4a", "m4v", "mp4", "mov", "mkv", "mka", "webm", "avi", "wmv", "wma", "asf",
         "ts", "m2ts", "mts",
     ]
@@ -818,7 +957,7 @@ enum AudioDecoder: Loggable {
     }
 
     /// Human-readable container name for an "unsupported container" alert —
-    /// only ever an extension outside `supportedContainerExtensions`.
+    /// only ever an extension outside `supportedExtensions`.
     private static func containerDisplayName(_ ext: String) -> String {
         ext.isEmpty ? "Unknown" : ext.uppercased()
     }

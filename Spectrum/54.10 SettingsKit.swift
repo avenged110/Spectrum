@@ -18,6 +18,33 @@
 /// rows). None of them depends on the window, so a project can take just the one it wants
 /// and put it inside a window it builds itself.
 ///
+/// TWO ROW STYLES
+/// ──────────────
+/// The same rows draw in either of two styles, chosen by where they are put:
+///
+///   • Plain (the default): checkboxes lead their titles, captions sit beneath, and a
+///     control-less title is inset to line up with them — Film Tracker's Settings sheet.
+///   • Table: inside a `SettingsSection` (or a bare `SettingsTable`), each row is a cell of
+///     a grouped table — title and optional caption leading, the row's control (its
+///     checkbox included) trailing, a divider between cells — CalShare's Settings.
+///
+///     SettingsPage(spacing: SettingsMetrics.tableSectionSpacing,
+///                  padding: SettingsMetrics.tablePagePadding) {
+///         SettingsSection("General", footer: "Shown beneath the table.") {
+///             LaunchAtLoginToggle()
+///             SettingsDescribedToggle("Play sounds", isOn: $sounds)
+///             SettingsRow("Refresh every") { Picker(…) { … }.labelsHidden().fixedSize() }
+///             SettingsControlStrip { Button("Reset") { … } }   // trailing buttons
+///         }
+///         SettingsSection("Troubleshooting") {
+///             SettingsLoggingSection(loggingEnabledKey: …)       // two cells
+///         }
+///     }
+///
+/// `SettingsSection` sets `\.settingsRowStyle` to `.table` for its rows; set it yourself to
+/// draw a row in either style anywhere. The table's measurements and chrome are a
+/// `SettingsTableStyle`, set with `.settingsTableStyle(_:)`.
+///
 /// WHY NOT A SwiftUI `Settings` SCENE
 /// ──────────────────────────────────
 /// It reassigns the window title from the selected tab's `tabItem` label on every tab
@@ -839,9 +866,9 @@ public enum SettingsMainMenu {
         dispatchPrecondition(condition: .onQueue(.main))
         menu.removeAllItems()
         menu.addItem(NSMenuItem(title: "Undo",
-                                action: Selector(("undo:")), keyEquivalent: "z"))
+                                action: #selector(SettingsKitUndoActions.undo(_:)), keyEquivalent: "z"))
         menu.addItem(NSMenuItem(title: "Redo",
-                                action: Selector(("redo:")), keyEquivalent: "Z"))
+                                action: #selector(SettingsKitUndoActions.redo(_:)), keyEquivalent: "Z"))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Cut",
                                 action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
@@ -1130,7 +1157,40 @@ public struct SettingsLoggingSection: View, Loggable {
         self.onChange = onChange
     }
 
+    @Environment(\.settingsRowStyle) private var rowStyle
+
     public var body: some View {
+        switch rowStyle {
+        case .plain: behavior(plainBody)
+        case .table: tableBody
+        }
+    }
+
+    /// Two cells: the checkbox, then the buttons at the trailing edge. The behavior rides on
+    /// the first, so each cell stays a separate subview of the table.
+    @ViewBuilder
+    private var tableBody: some View {
+        behavior(SettingsRow(title, description: caption, leading: .checkbox($loggingEnabled)))
+        SettingsControlStrip {
+            revealButton
+            // Its ellipsis is the confirmation it asks for.
+            Button("Clear Log…") { showClearLogAlert = true }
+                .disabled(!monitor.logFileExists)
+        }
+    }
+
+    private var revealButton: some View {
+        Button("Reveal Log in Finder") {
+            let url = Logger.safeLogFileURL
+            if FileManager.default.fileExists(atPath: url.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                Self.log("Reveal log triggered.")
+            }
+        }
+        .disabled(!monitor.logFileExists)
+    }
+
+    private var plainBody: some View {
         Toggle(isOn: $loggingEnabled) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
@@ -1140,14 +1200,7 @@ public struct SettingsLoggingSection: View, Loggable {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 12) {
-                    Button("Reveal Log in Finder") {
-                        let url = Logger.safeLogFileURL
-                        if FileManager.default.fileExists(atPath: url.path) {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                            Self.log("Reveal log triggered.")
-                        }
-                    }
-                    .disabled(!monitor.logFileExists)
+                    revealButton
 
                     Button("Clear Log") { showClearLogAlert = true }
                     .disabled(!monitor.logFileExists)
@@ -1157,6 +1210,11 @@ public struct SettingsLoggingSection: View, Loggable {
                 .padding(.top, 8)
             }
         }
+    }
+
+    /// What the checkbox does, the monitor that gates the buttons, and Clear's alert.
+    private func behavior(_ content: some View) -> some View {
+        content
         .onChange(of: loggingEnabled) { oldValue, newValue in
             /// Compared against `oldValue`, NOT the preference: `@AppStorage` commits the
             /// new value before this closure runs, so the preference always equals
@@ -1226,8 +1284,10 @@ public struct LaunchAtLoginToggle: View, Loggable {
         self.title = title
     }
 
+    @Environment(\.settingsRowStyle) private var rowStyle
+
     public var body: some View {
-        Toggle(title, isOn: Binding(
+        let binding = Binding(
             get: { isOn },
             set: { newValue in
                 isOn = newValue
@@ -1237,7 +1297,13 @@ public struct LaunchAtLoginToggle: View, Loggable {
                     try? await Task.sleep(for: .milliseconds(300))
                     isOn = LoginItemManager.isEnabled
                 }
-            }))
+            })
+        Group {
+            switch rowStyle {
+            case .plain: Toggle(title, isOn: binding)
+            case .table: SettingsRow(title, leading: .checkbox(binding))
+            }
+        }
             .onAppear { isOn = LoginItemManager.isEnabled }
             .onReceive(NotificationCenter.default.publisher(
                 for: NSApplication.didBecomeActiveNotification)
@@ -1288,6 +1354,17 @@ public enum SettingsMetrics {
     /// Horizontal gap between buttons in a row's accessory strip.
     public static let controlSpacing: CGFloat = 12
 
+    /// In a table cell: the least gap between the title and the trailing control, and
+    /// between the trailing buttons of a `SettingsControlStrip`.
+    public static let tableControlSpacing: CGFloat = 12
+    public static let tableButtonSpacing: CGFloat = 8
+
+    /// How far a table cell's trailing control is drawn below the center it is laid out on.
+    /// Measured, a push button or pop-up sits within a quarter point of its cell's center, but
+    /// its bezel's shading makes it read as high; this point down makes it read as centered.
+    /// Drawn only (an offset), so the cell's height and its title's place don't change.
+    public static let trailingControlDrop: CGFloat = 1
+
     /// Padding from the row's caption down to its accessory strip.
     public static let accessoryTopPadding: CGFloat = 8
 
@@ -1295,6 +1372,12 @@ public enum SettingsMetrics {
     /// by hand — a stored reference to it cannot be nonisolated, and these values are read
     /// from nonisolated default-argument positions.
     public static let edgePadding: CGFloat = 18
+
+    /// Vertical gap between the sections of a table-style page.
+    public static let tableSectionSpacing: CGFloat = 20
+
+    /// A table-style page's edge padding.
+    public static let tablePagePadding: CGFloat = 24
 }
 
 public extension View {
@@ -1369,7 +1452,40 @@ public struct SettingsRow<Trailing: View, Accessory: View>: View {
         self.accessory = accessory
     }
 
+    @Environment(\.settingsRowStyle) private var rowStyle
+
     public var body: some View {
+        switch rowStyle {
+        case .plain: plainBody
+        case .table: tableBody
+        }
+    }
+
+    /// The table cell: title and caption leading, the control (a checkbox included)
+    /// trailing, and any accessory beneath. `inset` has no column to line up with here.
+    private var tableBody: some View {
+        VStack(alignment: .leading, spacing: SettingsMetrics.rowContentSpacing) {
+            HStack(alignment: description == nil ? .firstTextBaseline : .center,
+                   spacing: SettingsMetrics.tableControlSpacing) {
+                SettingsRowLabel(title, description: description)
+                Spacer(minLength: SettingsMetrics.tableControlSpacing)
+                trailing().settingsTrailingControl()
+                if let checkbox {
+                    Toggle(title, isOn: checkbox).labelsHidden().settingsTrailingControl()
+                }
+            }
+            accessory()
+        }
+        .disabled(!isEnabled)
+    }
+
+    private var checkbox: Binding<Bool>? {
+        if case .checkbox(let isOn) = leading { return isOn }
+        return nil
+    }
+
+    @ViewBuilder
+    private var plainBody: some View {
         switch leading {
         case .checkbox(let isOn):
             Toggle(isOn: isOn) { label }
@@ -1425,12 +1541,25 @@ public struct SettingsControlStrip<Content: View>: View {
         self.content = content
     }
 
+    @Environment(\.settingsRowStyle) private var rowStyle
+
+    /// Plain: leading, under the caption above. Table: a cell of its own, the buttons at
+    /// its trailing edge.
     public var body: some View {
-        HStack(spacing: SettingsMetrics.controlSpacing) {
-            content()
-            Spacer()
+        switch rowStyle {
+        case .plain:
+            HStack(spacing: SettingsMetrics.controlSpacing) {
+                content()
+                Spacer()
+            }
+            .padding(.top, SettingsMetrics.accessoryTopPadding)
+        case .table:
+            HStack(spacing: SettingsMetrics.tableButtonSpacing) {
+                Spacer()
+                content()
+            }
+            .settingsTrailingControl()
         }
-        .padding(.top, SettingsMetrics.accessoryTopPadding)
     }
 }
 
@@ -1460,19 +1589,20 @@ public struct SettingsPage<Content: View>: View {
 
 // MARK: - Described Toggle
 
-/// A checkbox with a secondary description beneath it. Passing `isEnabled: false` dims the
-/// caption along with the control, for a row that depends on another setting.
+/// A checkbox with an optional secondary description beneath it (in a table, beside it).
+/// Passing `isEnabled: false` dims the caption along with the control, for a row that
+/// depends on another setting.
 ///
 /// A thin preset over `SettingsRow(_:description:leading:isEnabled:)` — kept as its own
 /// name because call sites already read well.
 @MainActor
 public struct SettingsDescribedToggle: View {
     private let title: String
-    private let description: String
+    private let description: String?
     private let isEnabled: Bool
     @Binding private var isOn: Bool
 
-    public init(_ title: String, description: String,
+    public init(_ title: String, description: String? = nil,
                 isOn: Binding<Bool>, isEnabled: Bool = true) {
         self.title = title
         self.description = description
@@ -1486,4 +1616,298 @@ public struct SettingsDescribedToggle: View {
                     leading: .checkbox($isOn),
                     isEnabled: isEnabled)
     }
+}
+// MARK: - Table Style
+///
+/// The second row style (see TWO ROW STYLES at the top of the file): titled sections, each a
+/// grouped table of cells. `SettingsSection` is the usual entry point; `SettingsTable` is
+/// the bare table, for a grouping without a title. Inside either, every row factory above
+/// draws as a cell, and any other view is a cell as it is.
+///
+/// Measurements and chrome come from the `SettingsTableStyle` in the environment, so a
+/// project can match its own cards without forking the views:
+///
+///     .settingsTableStyle(SettingsTableStyle(cornerRadius: 12))
+///     .settingsTableStyle(SettingsTableStyle(chrome: { AnyView($0.myCardChrome()) }))
+///
+/// A section's title and footer are inset by the cells' own horizontal padding, on both
+/// sides, so they start where the cells' titles do and wrap where the cells' content ends.
+
+/// How the row factories draw.
+public enum SettingsRowStyle: Sendable {
+    /// Checkbox leading its title, caption beneath — a plain settings tab.
+    case plain
+    /// A grouped table's cell: title and caption leading, control trailing.
+    case table
+}
+
+/// A grouped table's measurements and chrome.
+public struct SettingsTableStyle: Sendable {
+    /// Each cell's inset from the table's sides, and the inset of its dividers, the
+    /// section's title and its footer.
+    public var rowHorizontalPadding: CGFloat
+    /// Each cell's inset from the dividers above and below it.
+    public var rowVerticalPadding: CGFloat
+    /// Between a section's title, its table and its footer.
+    public var titleSpacing: CGFloat
+    public var titleFont: Font
+    public var footerFont: Font
+    /// The plain chrome: a filled rounded rectangle with a hairline border.
+    public var cornerRadius: CGFloat
+    public var fill: Color
+    public var border: Color
+    public var borderWidth: CGFloat
+    /// Replaces the plain chrome, for a project whose cards are drawn its own way. Given the
+    /// table's rows, it returns them dressed.
+    public var chrome: (@MainActor @Sendable (AnyView) -> AnyView)?
+
+    public init(rowHorizontalPadding: CGFloat = 12,
+                rowVerticalPadding: CGFloat = 9,
+                titleSpacing: CGFloat = 6,
+                titleFont: Font = .headline,
+                footerFont: Font = .caption,
+                cornerRadius: CGFloat = 10,
+                fill: Color = Color(nsColor: .controlBackgroundColor),
+                border: Color = Color(nsColor: .separatorColor),
+                borderWidth: CGFloat = 1,
+                chrome: (@MainActor @Sendable (AnyView) -> AnyView)? = nil) {
+        self.rowHorizontalPadding = rowHorizontalPadding
+        self.rowVerticalPadding = rowVerticalPadding
+        self.titleSpacing = titleSpacing
+        self.titleFont = titleFont
+        self.footerFont = footerFont
+        self.cornerRadius = cornerRadius
+        self.fill = fill
+        self.border = border
+        self.borderWidth = borderWidth
+        self.chrome = chrome
+    }
+
+    public static let standard = SettingsTableStyle()
+}
+
+private struct SettingsRowStyleKey: EnvironmentKey {
+    static let defaultValue = SettingsRowStyle.plain
+}
+
+private struct SettingsTableStyleKey: EnvironmentKey {
+    static let defaultValue = SettingsTableStyle.standard
+}
+
+public extension EnvironmentValues {
+    /// How the row factories draw. `SettingsTable` sets `.table` for its cells.
+    var settingsRowStyle: SettingsRowStyle {
+        get { self[SettingsRowStyleKey.self] }
+        set { self[SettingsRowStyleKey.self] = newValue }
+    }
+
+    var settingsTableStyle: SettingsTableStyle {
+        get { self[SettingsTableStyleKey.self] }
+        set { self[SettingsTableStyleKey.self] = newValue }
+    }
+}
+
+public extension View {
+    /// Draws a table cell's trailing control `SettingsMetrics.trailingControlDrop` lower, as
+    /// `SettingsRow` and `SettingsControlStrip` do. For a cell laid out by hand.
+    func settingsTrailingControl() -> some View {
+        offset(y: SettingsMetrics.trailingControlDrop)
+    }
+
+    /// The measurements and chrome of every `SettingsSection` and `SettingsTable` within.
+    func settingsTableStyle(_ style: SettingsTableStyle) -> some View {
+        environment(\.settingsTableStyle, style)
+    }
+}
+
+/// A titled table, the way a grouped Form's sections read, with an optional footer beneath.
+@MainActor
+public struct SettingsSection<Content: View>: View {
+    @Environment(\.settingsTableStyle) private var style
+    private let title: String?
+    private let footer: String?
+    private let content: Content
+
+    public init(_ title: String? = nil, footer: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.footer = footer
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: style.titleSpacing) {
+            if let title {
+                Text(title)
+                    .font(style.titleFont)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, style.rowHorizontalPadding)
+            }
+            SettingsTable { content }
+            if let footer { SettingsSectionFooter(footer) }
+        }
+    }
+}
+
+/// A grouped table: each subview of `content` a cell, with a divider between cells. Its
+/// cells draw in the table row style.
+@MainActor
+public struct SettingsTable<Content: View>: View {
+    @Environment(\.settingsTableStyle) private var style
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        let rows = VStack(alignment: .leading, spacing: 0) {
+            Group(subviews: content) { cells in
+                ForEach(cells) { cell in
+                    if cell.id != cells.first?.id {
+                        Divider().padding(.horizontal, style.rowHorizontalPadding)
+                    }
+                    cell
+                        .padding(.horizontal, style.rowHorizontalPadding)
+                        .padding(.vertical, style.rowVerticalPadding)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .environment(\.settingsRowStyle, .table)
+
+        if let chrome = style.chrome {
+            chrome(AnyView(rows))
+        } else {
+            let shape = RoundedRectangle(cornerRadius: style.cornerRadius, style: .continuous)
+            rows
+                .background(style.fill, in: shape)
+                .overlay(shape.strokeBorder(style.border, lineWidth: style.borderWidth).allowsHitTesting(false))
+        }
+    }
+}
+
+/// A cell's title, and its caption beneath in the footer's style. Both dim with the cell's
+/// control. For a cell laid out by hand.
+@MainActor
+public struct SettingsRowLabel: View {
+    @Environment(\.isEnabled) private var isEnabled
+    private let title: String
+    private let description: String?
+
+    public init(_ title: String, description: String? = nil) {
+        self.title = title
+        self.description = description
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .foregroundStyle(isEnabled ? AnyShapeStyle(.primary)
+                                           : AnyShapeStyle(Color(nsColor: .disabledControlTextColor)))
+            if let description {
+                Text(description)
+                    .font(.caption)
+                    .foregroundStyle(isEnabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(.quaternary))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// The note beneath a table, inset to line up with its cells' titles.
+@MainActor
+public struct SettingsSectionFooter: View {
+    @Environment(\.settingsTableStyle) private var style
+    private let text: String
+
+    public init(_ text: String) { self.text = text }
+
+    public var body: some View {
+        Text(text)
+            .font(style.footerFont)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, style.rowHorizontalPadding)
+    }
+}
+
+/// A list inside a cell: an outlined box holding the list, with a bar of glyph buttons
+/// ("+", "−") along its bottom, as macOS draws an editable list in a settings pane.
+///
+///     SettingsEmbeddedList(height: 200) {
+///         MyTable()
+///     } buttons: {
+///         SettingsListBarButton(symbol: "plus", help: "Add") { … }
+///         SettingsListBarButton(symbol: "minus", help: "Remove") { … }.disabled(nothingSelected)
+///     }
+@MainActor
+public struct SettingsEmbeddedList<List: View, Buttons: View>: View {
+    private let height: CGFloat
+    private let cornerRadius: CGFloat
+    private let barHeight: CGFloat
+    private let list: List
+    private let buttons: Buttons
+
+    public init(height: CGFloat, cornerRadius: CGFloat = 6, barHeight: CGFloat = 24,
+                @ViewBuilder list: () -> List, @ViewBuilder buttons: () -> Buttons) {
+        self.height = height
+        self.cornerRadius = cornerRadius
+        self.barHeight = barHeight
+        self.list = list()
+        self.buttons = buttons()
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        VStack(spacing: 0) {
+            list.frame(height: height)
+            Divider()
+            HStack(spacing: 0) {
+                buttons
+                Spacer()
+            }
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 4)
+            .frame(height: barHeight)
+            .background(.background.secondary)
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false))
+    }
+}
+
+/// A square glyph button for a `SettingsEmbeddedList`'s bottom bar.
+@MainActor
+public struct SettingsListBarButton: View {
+    private let symbol: String
+    private let help: String
+    private let action: () -> Void
+
+    public init(symbol: String, help: String, action: @escaping () -> Void) {
+        self.symbol = symbol
+        self.help = help
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 24, height: 22)
+                .contentShape(Rectangle())
+        }
+        .help(help)
+    }
+}
+
+// MARK: - Undo Actions
+
+/// Declares the responder-chain actions `undo:` and `redo:` so the Edit menu can name them
+/// with `#selector`, which the compiler checks, instead of building a `Selector` from a
+/// string. AppKit implements them (on NSResponder subclasses and the window's undo
+/// manager) without exposing them to Swift. Never instantiated; it only spells
+/// the selectors.
+private final class SettingsKitUndoActions: NSObject {
+    @objc func undo(_ sender: Any?) {}
+    @objc func redo(_ sender: Any?) {}
 }

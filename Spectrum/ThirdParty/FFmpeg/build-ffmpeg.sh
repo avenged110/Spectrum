@@ -18,7 +18,7 @@
 #               recovery for chunked containers and raw-stream probing)
 #   protocol  : file
 #   libraries : libavformat, libavcodec, libavutil, libswresample (the Opus
-#               decoder requires it; nothing else uses it — no swscale/avfilter)
+#               and DSD decoders use it internally — no swscale/avfilter)
 #
 # Everything else — programs, docs, network, hardware acceleration, external
 # libraries, every other codec/format — is disabled. The result is an arm64-only
@@ -32,7 +32,7 @@
 
 set -euo pipefail
 
-VERSION="${1:-9.0.2}"
+VERSION="${1:-9.1}"
 MIN_MACOS="15.6"                            # keep in sync with MACOSX_DEPLOYMENT_TARGET
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d /tmp/ffmpeg-build.XXXXXX)"
